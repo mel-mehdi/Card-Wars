@@ -1,0 +1,4 @@
+node_modules/
+dist/
+# generated from your own copy of the game by `npm run import`; do not publish
+public/game/
