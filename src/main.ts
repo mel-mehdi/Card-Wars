@@ -64,6 +64,7 @@ async function main(): Promise<void> {
 
   const showMenus = (): void => { menus.render(); app.replaceChildren(menus.root); menus.focusCurrent(); };
   const fight = (q: QuestDef): void => {
+    menus.sleep();
     const screen = new BattleScreen(art, profile, q, (won, b) => {
       if (won === null) { screen.destroy(); showMenus(); return; }
       const rewards = profile.finish(q, won, b.stats);

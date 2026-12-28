@@ -15,6 +15,10 @@ OUT = ROOT / "public" / "models"
 WORKERS = 3  # each one holds the whole game file in memory
 FPS = 15
 LANDS = dict(Corn="Corn", Plains="Plain", Swamp="Swamp", Cotton="Cotton", Sand="Sand")
+# Menu pieces that live inside a scene: file -> last part of their path. Clips are matched by a word in their name.
+PROPS = dict(p_chest="NormalParent/NChest", p_gemchest="PremiumParent/PChest", p_forge="CardCraft/Crafting", p_fuse="CardFuse/Fuse",
+             p_gems="ButtonGems/MarketGems/Gems", p_bmo="Menu Main Level/BackgroundBMO")
+SEASONAL = {"HalloweenChest", "ChristmasChest"}  # the game shows only one skin at a time
 # Animations kept per seated opponent; the rest are never shown.
 MOODS = dict(idle="Idle", fidget="Fidget", play="PlayCard", happy="Happy", sad="Sad", defeated="Defeated")
 
@@ -99,8 +103,9 @@ def mirror(prop, v): return [-v[0], v[1], v[2]] if prop == "translation" else [v
 
 
 class Glb:
-    def __init__(self, size):
+    def __init__(self, size, sharp=None):
         self.size, self.bin = size, bytearray()
+        self.sharp = sharp or {}  # full-size textures by name, for scenes saved with their low_ versions
         self.g = dict(asset=dict(version="2.0"), scene=0, scenes=[dict(nodes=[0])], nodes=[], meshes=[], materials=[], textures=[],
                       images=[], accessors=[], bufferViews=[], skins=[], animations=[], samplers=[dict(magFilter=9729, minFilter=9987)],
                       extensionsUsed=["KHR_materials_unlit", "EXT_texture_webp"])
@@ -139,7 +144,9 @@ class Glb:
         env = texs.get("_MainTex")
         if not env or not env.m_Texture.m_PathID: return None
         from PIL import Image
-        img = env.m_Texture.read().image
+        tex = env.m_Texture.read()
+        full = self.sharp.get(tex.m_Name[4:]) if tex.m_Name.startswith("low_") else None
+        img = (full.read() if full else tex).image
         see_through = any(w in name for w in ("Transparent", "Alpha", "Particles", "Cutout"))
         img = img.convert("RGBA" if see_through else "RGB")
         k = self.size / max(img.size)
@@ -195,7 +202,7 @@ class Glb:
     def tree(self, tr, root=False, path=""):
         """Copies a transform hierarchy; returns the node index or None when the branch is switched off."""
         go = tr.m_GameObject.read()
-        if not go.m_IsActive and not root: return None
+        if not root and (not go.m_IsActive or go.m_Name in SEASONAL): return None
         node = dict(name=go.m_Name); index = len(self.g["nodes"])
         self.g["nodes"].append(node); self.nodes[tr.object_reader.path_id] = index
         for prop, v, rest in (("translation", tr.m_LocalPosition, [0, 0, 0]), ("rotation", tr.m_LocalRotation, [0, 0, 0, 1]), ("scale", tr.m_LocalScale, [1, 1, 1])):
@@ -218,6 +225,7 @@ class Glb:
         return index
 
     def build(self, tr, want):
+        roles = set()
         self.skins, self.players = [], []
         self.tree(tr, True)
         for node, r in self.skins:
@@ -239,7 +247,7 @@ class Glb:
             for ptr in player.m_Animations or []:
                 if not ptr.m_PathID: continue
                 clip = ptr.read(); role = want(clip.m_Name)
-                if role: self.animate(tr, clip, role)
+                if role and role not in roles: roles.add(role); self.animate(tr, clip, role)
 
     def animate(self, tr, clip, role):
         paths = {"": tr}
@@ -310,6 +318,8 @@ def jobs():
     for land, prefab in LANDS.items():
         index["lands"][land] = [f"g_{prefab.lower()}{i}" for i in range(1, 5)]
         for i in range(1, 5): files[f"g_{prefab.lower()}{i}"] = (f"Land_{prefab}{i}", 512, "scene")
+    for key, tail in PROPS.items(): files[key] = (tail, 512, "prop")
+    files["m_map"] = ("QuestMap_Main", 2048, "scene")
     files["a_board"] = ("GameBoard", 512, "scene")
     return files, index
 
@@ -320,12 +330,21 @@ def work(part):
     mine = sorted(files)[part::WORKERS]
     env, roots = UnityPy.load(str(GAME / "data.unity3d")), {}
     wanted = {files[f][0].lower() for f in mine}
+    tails = {files[f][0].split("/")[-1]: files[f][0] for f in mine if "/" in files[f][0]}
+    sharp = {}
     for o in env.objects:
+        if tails and o.type.name == "Texture2D":
+            name = o.peek_name()
+            if not name.startswith("low_") and o.assets_file.name == "resources.assets" or name not in sharp: sharp[name] = o
         if o.type.name != "Transform": continue
         t = o.read()
-        if t.m_Father.m_PathID: continue
-        name = t.m_GameObject.read().m_Name.lower()
-        if name in wanted: roots.setdefault(name, t)
+        name = t.m_GameObject.read().m_Name
+        if not t.m_Father.m_PathID:
+            if name.lower() in wanted: roots.setdefault(name.lower(), t)
+        elif name in tails:
+            at, up = name, t
+            while up.m_Father.m_PathID and at.count("/") < tails[name].count("/"): up = up.m_Father.read(); at = f"{up.m_GameObject.read().m_Name}/{at}"
+            if at == tails[name]: roots.setdefault(at.lower(), t)
     problems = []
     for f in mine:
         prefab, size, rule = files[f]
@@ -333,8 +352,9 @@ def work(part):
         if not tr: problems.append(f"{prefab}: not found"); continue
         if rule == "creature": want = lambda n: "intro" if n.lower().endswith("intro") else "idle" if n.lower().endswith("idle") else None
         elif rule == "scene": want = lambda n: "loop"
+        elif rule == "prop": want = lambda n: "open" if "open" in n.lower() else "idle" if any(w in n.lower() for w in ("idle", "loop", "craft")) else None
         else: want = rule.get
-        glb = Glb(size)
+        glb = Glb(size, sharp)
         try:
             glb.build(tr, want)
             if not glb.g["meshes"]: raise ValueError("nothing to show")

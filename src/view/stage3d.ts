@@ -1,0 +1,508 @@
+import {
+  AnimationMixer, CircleGeometry, Color, CylinderGeometry, Group, LoopOnce, Mesh, MeshBasicMaterial, PerspectiveCamera, Plane, PlaneGeometry, Raycaster, Scene, Vector2, Vector3, WebGLRenderer,
+  type AnimationClip, type Object3D,
+} from 'three';
+import type { CardDef, Land } from '../engine/types';
+import { dpr, INK, label, roundRect, TINT, type Assets } from './assets';
+import { applyPose, basic, calm, cardMesh, dispose, ease, easeOut, fitPose, GROUND, LAND_X, landscape, LANE_Z, Library, mixPose, paint, piece, seatLeader, shadow, Tweens, woodTable, type Pose } from './kit3d';
+
+export interface Pin { id: number; art: string; open: boolean; next: boolean; stars: number; place: string; button: HTMLElement }
+export type View =
+  | { page: 'map'; pins: Pin[] }
+  | { page: 'deck'; leader: string; lands: Land[]; cast: (CardDef | null)[] }
+  | { page: 'shop' }
+  | { page: 'forge'; card: CardDef | null; parts: CardDef[] }
+  | { page: 'settings'; leader: string };
+type Page = View['page'];
+interface Token { pin: Pin; group: Group; coin: Group; look: string; at: Vector3 }
+interface Diorama { scene: Scene; mixers: AnimationMixer[]; points: Vector3[]; dir: Vector3; ready: Promise<void> }
+interface Chest { object: Object3D; mixer: AnimationMixer; clips: AnimationClip[] }
+export type ChestKind = 'Normal' | 'Premium';
+
+const v = (x: number, y: number, z: number): Vector3 => new Vector3(x, y, z);
+/** Table top without the game board on it. */
+const TABLE = -3.4;
+const MAP_DIR = v(0, 0.92, -0.72).normalize(), COIN = 3.3;
+/** Creatures that live along the road, by campaign place. */
+const LOCALS: Record<string, string[]> = {
+  TreeFort: ['nicetree', 'lovebird', 'axey'], Picnic: ['cow', 'pig', 'farmertom'], Candy: ['snownice', 'sugarimp', 'wallofchocolate'], BeachParty: ['sandcastle', 'sandshark', 'peachdjini'],
+  Cave: ['ghostlytree', 'ghostbull', 'mausoleum'], Ice: ['igloo', 'iceicebaby', 'snowball'], Sand: ['sandpyramid', 'cactusthug', 'sandsphinx'], DarkForest: ['treeevil', 'vampbaldman', 'treeofugliness'],
+};
+
+/** One 3D scene behind the menu pages. Pages describe what to show; text and controls stay in HTML above it. */
+export class Stage3D {
+  readonly canvas = document.createElement('canvas');
+  onLost: (() => void) | null = null;
+  /** Called when the campaign place in the middle of the map changes. */
+  onPlace: ((place: string) => void) | null = null;
+  private renderer: WebGLRenderer;
+  private camera = new PerspectiveCamera(36, 1, 2, 2400);
+  private lib = new Library();
+  private tweens = new Tweens();
+  private sets = new Map<Page, Diorama>();
+  private page: Page | null = null;
+  private slot: HTMLElement | null = null;
+  private W = 1; private H = 1;
+  private pose: Pose = { eye: v(40, 30, 0), at: v(0, 0, 0), shift: new Vector2() };
+  private from: Pose | null = null; private goal: Pose = this.pose; private moveStart = 0; private moveLength = 1;
+  private frame = 0; private last = 0; private dirty = true;
+  private resizer = new ResizeObserver(() => this.resize());
+  /** How far the visitor has turned the scene. */
+  private turn = 0;
+  // Map
+  private tokens = new Map<number, Token>(); private mapAt = v(0, 0, 0); private zoom = 74; private place = ''; private livened = new Set<string>();
+  // Deck and forge
+  private lands = new Map<number, { land: string; object: Object3D | null }>(); private cast = new Map<string, { id: string; group: Group; mixer: AnimationMixer | null }>(); private leader = ''; private seated: Object3D | null = null;
+  private chests: Partial<Record<ChestKind, Chest>> = {};
+
+  constructor(private art: Assets) {
+    this.canvas.className = 'stage';
+    this.canvas.setAttribute('aria-hidden', 'true');
+    this.renderer = new WebGLRenderer({ canvas: this.canvas, antialias: true, powerPreference: 'low-power' });
+    this.canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); if (!this.lib.dead) this.onLost?.(); });
+    this.resizer.observe(this.canvas);
+  }
+  open(): Promise<void> { return this.lib.open(); }
+
+  // ---- pages ----
+  /** Shows a page. `slot` is the part of the layout the scene should fill; it also takes drags and pinches. */
+  async show(view: View, slot: HTMLElement): Promise<void> {
+    const changed = view.page !== this.page;
+    this.page = view.page;
+    if (slot !== this.slot) { this.slot = slot; this.listen(slot); }
+    let set = this.sets.get(view.page);
+    if (!set) {
+      const scene = new Scene();
+      scene.background = new Color('#33223d');
+      set = { scene, mixers: [], points: [], dir: v(1, 0.4, 0), ready: Promise.resolve() };
+      this.sets.set(view.page, set);
+      set.ready = this.build(view, set);
+    }
+    if (changed) { this.turn = 0; this.resize(true); }
+    await set.ready;
+    if (this.lib.dead || this.page !== view.page) return;
+    if (view.page === 'map') this.pins(view.pins, set);
+    if (view.page === 'deck') await this.deck(view.leader, view.lands, view.cast, set);
+    if (view.page === 'forge') await this.recipe(view.card, view.parts, set);
+    this.dirty = true;
+    this.run();
+  }
+  private async build(view: View, set: Diorama): Promise<void> {
+    const { scene } = set, room = this.lib.index?.arenas.TreeFort ?? [];
+    if (view.page === 'map') { await this.map(set, view.pins); return; }
+    const [table] = await Promise.all([this.lib.place(scene, room[1]), this.lib.place(scene, room[0])]);
+    if (!table) scene.add(woodTable());
+    if (view.page === 'deck') {
+      await this.lib.place(scene, 'a_board', (o) => { o.rotation.y = Math.PI; });
+      set.points = [v(3, GROUND, 21), v(3, GROUND, -21), v(-23, GROUND, 21), v(-23, GROUND, -21), v(-60, 17, 0)];
+      set.dir = v(1, 0.36, 0);
+    }
+    if (view.page === 'shop') {
+      set.points = [v(4, TABLE - 1, 21), v(4, TABLE - 1, -21), v(-6, 15, 21), v(-6, 15, -21)];
+      set.dir = v(1, 0.34, 0);
+      await Promise.all([this.chest('Normal', 'p_chest', 11, set), this.chest('Premium', 'p_gemchest', -11, set), this.prop('p_gems', v(-14, TABLE, 0), 8, set)]);
+    }
+    if (view.page === 'forge') {
+      set.points = [v(8, TABLE - 1, 17), v(8, TABLE - 1, -17), v(-6, 15, 17), v(-6, 15, -17)];
+      set.dir = v(1, 0.42, 0);
+      await this.prop('p_forge', v(6, TABLE, 0), 26, set);
+    }
+    if (view.page === 'settings') {
+      set.points = [v(62, -26, 0), v(-62, -26, 0), v(62, 22, 0), v(-62, 22, 0)];
+      set.dir = v(0, 0.3, -1);
+      const foe = view.leader === 'Leader_Jake' ? 'Leader_Finn' : 'Leader_Jake';
+      const people = await Promise.all([seatLeader(this.lib, scene, view.leader, room[2], true), seatLeader(this.lib, scene, foe, room[2])]);
+      people.forEach((p) => p && this.idle(p.object, p.model.clips, set));
+      const bmo = await this.lib.place(scene, 'p_bmo', (o) => { o.position.set(-46, -36.5, 70); o.rotation.y = Math.PI; });
+      if (bmo) this.idle(bmo.object, bmo.model.clips, set);
+    }
+  }
+  private idle(o: Object3D, clips: AnimationClip[], set: Diorama): AnimationMixer {
+    const mixer = new AnimationMixer(o), idle = clips.find((c) => c.name === 'idle');
+    if (idle) { mixer.clipAction(idle).play(); mixer.update(0); }
+    set.mixers.push(mixer);
+    return mixer;
+  }
+  /** Puts a menu object on the table, sized and centred by its resting shape and facing the camera. */
+  private async prop(file: string, at: Vector3, size: number, set: Diorama, turn = Math.PI / 2): Promise<Chest | null> {
+    const p = await this.lib.place(set.scene, file);
+    if (!p) return null;
+    const { box } = p.model, span = box.getSize(v(0, 0, 0)), mid = box.getCenter(v(0, 0, 0)), k = size / Math.max(span.x, span.y, span.z);
+    const holder = new Group(), inner = new Group();
+    inner.position.set(-mid.x, -box.min.y, -mid.z);
+    inner.add(p.object); holder.add(inner);
+    holder.scale.setScalar(k); holder.position.copy(at); holder.rotation.y = turn;
+    const blob = shadow((span.x * 1.25), span.z * 1.5); blob.position.y = 0.25 / k;
+    holder.add(blob);
+    set.scene.add(holder);
+    return { object: holder, mixer: this.idle(p.object, p.model.clips, set), clips: p.model.clips };
+  }
+
+  // ---- map ----
+  private async map(set: Diorama, pins: Pin[]): Promise<void> {
+    const land = await this.lib.place(set.scene, 'm_map');
+    if (this.lib.dead) return;
+    set.scene.background = new Color('#2d6f7a');
+    land?.object.updateMatrixWorld(true);
+    pins.forEach((pin, i) => {
+      const node = land?.object.getObjectByName(`Q${String(pin.id).padStart(4, '0')}`), at = v(0, 0, 0);
+      if (node) node.getWorldPosition(at);
+      else { const row = Math.floor(i / 5), step = i % 5; at.set((row % 2 ? 2 - step : step - 2) * 11 * -1, 0, -row * 12); } // no map model: a winding road
+      const group = new Group(), coin = new Group();
+      group.position.copy(at); group.add(coin); set.scene.add(group);
+      this.tokens.set(pin.id, { pin, group, coin, look: '', at });
+    });
+    if (!land) this.road(set.scene);
+    const next = pins.find((p) => p.next) ?? pins.at(-1)!;
+    this.mapAt.copy(this.tokens.get(next.id)!.at);
+  }
+  /** Simple ground and path for copies without the map model. */
+  private road(scene: Scene): void {
+    const ground = new Mesh(new PlaneGeometry(400, 500).rotateX(-Math.PI / 2), basic('#7fb857'));
+    ground.position.set(0, -1, -130); scene.add(ground);
+    const all = [...this.tokens.values()];
+    all.slice(1).forEach((t, i) => {
+      const a = all[i].at, d = t.at.clone().sub(a), path = new Mesh(new PlaneGeometry(4, d.length() + 3).rotateX(-Math.PI / 2), basic('#e8d4a0'));
+      path.position.copy(a).addScaledVector(d, 0.5).setY(-0.8); path.rotation.y = Math.atan2(d.x, d.z); scene.add(path);
+    });
+  }
+  private pins(pins: Pin[], set: Diorama): void {
+    for (const pin of pins) {
+      const t = this.tokens.get(pin.id)!, look = `${pin.open}${pin.next}${pin.stars}`;
+      t.pin = pin;
+      if (look === t.look) continue;
+      t.look = look;
+      dispose(t.coin); t.coin.clear();
+      const face = paint(192, 192, (g) => {
+        const c = 96;
+        g.fillStyle = INK; g.fillRect(0, 0, 192, 192);
+        g.save(); g.beginPath(); g.arc(c, c, 84, 0, 7); g.clip();
+        if (!pin.open) g.filter = 'grayscale(1) brightness(.62)';
+        this.art.cover(g, pin.art, 8, 8, 176, 176);
+        g.restore();
+        g.beginPath(); g.arc(c, c, 85, 0, 7); g.lineWidth = 12; g.strokeStyle = pin.next ? '#ffd23f' : pin.open ? '#fffaf0' : '#7d7488'; g.stroke();
+        if (pin.open && !pin.next) for (let i = 0; i < 3; i++) this.art.fit(g, i < pin.stars ? 'UI_Star_Full' : 'UI_Star_Empty', 42 + i * 36, 138, 38, 38);
+        roundRect(g, c - 34, 6, 68, 42, 14); g.fillStyle = INK; g.fill();
+        label(g, String(pin.id), c, 29, 34, pin.open ? '#fff' : '#b9b0c4', 'center', 0);
+      });
+      const rim = new Mesh(new CylinderGeometry(COIN, COIN, 0.8, 40).rotateX(Math.PI / 2), basic(pin.next ? '#c8860d' : pin.open ? '#5a4636' : '#3c3446'));
+      const front = new Mesh(new CircleGeometry(COIN, 40), new MeshBasicMaterial({ map: face }));
+      front.position.z = 0.42;
+      const stand = new Group();
+      stand.add(rim, front);
+      stand.rotation.set(-0.5, Math.PI, 0, 'YXZ'); stand.position.y = COIN * 0.98;
+      if (pin.next) stand.scale.setScalar(1.35);
+      t.coin.add(shadow(COIN * 2.4, COIN * 2), stand);
+      t.coin.userData.stand = stand;
+    }
+    this.liven(set);
+  }
+  /** Adds creatures beside the road once their part of the map comes near. */
+  private liven(set: Diorama): void {
+    for (const [place, files] of Object.entries(LOCALS)) {
+      const road = [...this.tokens.values()].filter((t) => t.pin.place === place);
+      if (this.livened.has(place) || !road.some((t) => t.at.distanceTo(this.mapAt) < 48)) continue;
+      this.livened.add(place);
+      files.forEach(async (name, i) => {
+        // Beside a node, on the side its neighbours leave free.
+        const at = Math.floor(((i + 0.5) / files.length) * road.length), here = road[at].at, a = road[at - 1]?.at ?? here, b = road[at + 1]?.at ?? here;
+        const side = v(b.z - a.z, 0, a.x - b.x).normalize(), spots = [side, side.clone().negate()].map((d) => here.clone().addScaledVector(d, 9.5));
+        const room = (p: Vector3) => Math.min(...[...this.tokens.values()].map((t) => t.at.distanceTo(p)));
+        const spot = room(spots[0]) > room(spots[1]) ? spots[0] : spots[1];
+        if (room(spot) < 6) return;
+        const p = await this.prop(`c_${name}`, spot.setY(0.6), 8, set, Math.PI);
+        if (p) this.dirty = true;
+      });
+    }
+  }
+  /** Moves the map to a duel. */
+  travel(id: number): void {
+    const t = this.tokens.get(id);
+    if (!t) return;
+    this.mapAt.copy(t.at); this.glide(520);
+  }
+
+  // ---- deck, forge, shop ----
+  private async deck(leader: string, lands: Land[], cast: (CardDef | null)[], set: Diorama): Promise<void> {
+    if (leader !== this.leader) {
+      this.leader = leader;
+      this.seated?.removeFromParent(); this.seated = null;
+      const p = await seatLeader(this.lib, set.scene, leader, undefined);
+      if (p && this.leader === leader) { this.seated = p.object; this.idle(p.object, p.model.clips, set); } else p?.object.removeFromParent();
+    }
+    await Promise.all(lands.map(async (land, lane) => {
+      const old = this.lands.get(lane);
+      if (old?.land === land) return;
+      const mine = { land: land as string, object: null as Object3D | null };
+      this.lands.set(lane, mine);
+      const object = await landscape(this.lib, this.art, set.scene, false, lane, land);
+      if (this.lands.get(lane) !== mine) { object?.removeFromParent(); return; }
+      old?.object?.removeFromParent(); mine.object = object;
+      if (old && object) this.tweens.burst(set.scene, v(-LAND_X, 0, LANE_Z[lane]), TINT[land], 8);
+    }));
+    await Promise.all(cast.map((c, lane) => this.actor(`d${lane}`, c, v(-7, GROUND, LANE_Z[lane]), 1.25, set)));
+  }
+  private async recipe(card: CardDef | null, parts: CardDef[], set: Diorama): Promise<void> {
+    const spots = [v(5, TABLE, 15), v(5, TABLE, -15), v(-4, TABLE, 16.5), v(-4, TABLE, -16.5)];
+    await Promise.all([this.actor('result', card, v(-9, TABLE + 4.6, 0), 2, set, true), ...spots.map((at, i) => this.actor(`p${i}`, parts[i] ?? null, at, 1.15, set))]);
+  }
+  /** Places one card's piece in a named spot, replacing what stood there. */
+  private async actor(key: string, card: CardDef | null, at: Vector3, scale: number, set: Diorama, raised = false): Promise<void> {
+    const old = this.cast.get(key);
+    if ((old?.id ?? '') === (card?.id ?? '')) return;
+    const mine = { id: card?.id ?? '', group: new Group(), mixer: null as AnimationMixer | null };
+    this.cast.set(key, mine);
+    const drop = () => { if (!old) return; old.group.removeFromParent(); set.mixers = set.mixers.filter((m) => m !== old.mixer); };
+    if (!card) { drop(); this.dirty = true; return; }
+    const p = card.type === 'spell' ? null : await piece(this.lib, this.art, card, true);
+    drop();
+    if (this.lib.dead || this.cast.get(key) !== mine) return;
+    const { group } = mine;
+    group.position.copy(at); group.rotation.y = Math.PI / 2;
+    if (p) { group.add(p.body); mine.mixer = p.mixer; if (p.mixer) set.mixers.push(p.mixer); }
+    else { const c = cardMesh(this.art, card, 4.6); c.position.y = 3.4; c.rotation.x = -0.2; group.add(c); }
+    const w = p?.width ?? 4.6, d = p?.depth ?? 2.6;
+    if (raised) { const base = new Mesh(new CylinderGeometry(4.2, 4.8, 2.3, 40), [basic('#4a3052'), basic(TINT[card.faction]), basic(INK)]); base.position.y = -1.15; group.add(base); }
+    const blob = shadow(w * 1.2, d * 1.5); blob.position.y = raised ? 0.05 : 0.2; group.add(blob);
+    set.scene.add(group);
+    this.dirty = true;
+    if (calm.matches) group.scale.setScalar(scale);
+    else this.tweens.add(380, (t) => { group.scale.setScalar(scale * (0.3 + 0.7 * easeOut(t))); });
+    this.run();
+  }
+  /** Sparks and a jump for a finished recipe. */
+  forged(): void {
+    const set = this.sets.get('forge'), a = this.cast.get('result');
+    if (!set || !a || calm.matches) return;
+    this.tweens.burst(set.scene, a.group.position.clone().add(v(3, 5, 0)), '#ffd23f', 16, 2);
+    const y = a.group.position.y;
+    this.tweens.add(800, (t) => { a.group.position.y = y + Math.sin(t * Math.PI) * 4; a.group.rotation.y = Math.PI / 2 + ease(t) * Math.PI * 4; }, () => { a.group.position.y = y; a.group.rotation.y = Math.PI / 2; });
+    this.run();
+  }
+  private async chest(kind: ChestKind, file: string, z: number, set: Diorama): Promise<void> {
+    const c = await this.prop(file, v(0, TABLE, z), 17, set);
+    if (c) { this.chests[kind] = c; return; }
+    if (this.lib.dead) return;
+    const sign = new Mesh(new PlaneGeometry(13, 13), new MeshBasicMaterial({ map: paint(256, 256, (g) => this.art.fit(g, kind === 'Normal' ? 'Prize_Chest_Gold' : 'Prize_Chest_Gems', 0, 0, 256, 256)), transparent: true }));
+    sign.position.set(0, TABLE + 6.5, z); sign.rotation.y = Math.PI / 2; set.scene.add(sign);
+  }
+  /** Plays the opening of a chest, moves in on it, and resolves when the card should appear. */
+  async openChest(kind: ChestKind): Promise<void> {
+    const set = this.sets.get('shop'), c = this.chests[kind], clip = c?.clips.find((x) => x.name === 'open'), z = kind === 'Normal' ? 11 : -11;
+    if (!set || calm.matches || this.page !== 'shop') return;
+    this.glide(420, fitPose(this.camera, [v(2, TABLE, z + 9), v(2, TABLE, z - 9), v(-4, 13, z)], v(1, 0.4, 0), this.area(), this.W, this.H));
+    let length = 500;
+    if (c && clip) {
+      c.mixer.stopAllAction();
+      const a = c.mixer.clipAction(clip).setLoop(LoopOnce, 1);
+      a.clampWhenFinished = true; a.reset().play();
+      length = Math.min(2200, clip.duration * 1000);
+    }
+    await new Promise((r) => setTimeout(r, length));
+    this.tweens.burst(set.scene, v(3, 5, z), '#ffd23f', 16, 2);
+    this.run();
+    await new Promise((r) => setTimeout(r, 260));
+  }
+  /** Closes the chests again and steps back. */
+  closeChests(): void {
+    for (const c of Object.values(this.chests)) { c.mixer.stopAllAction(); const idle = c.clips.find((x) => x.name === 'idle'); if (idle) c.mixer.clipAction(idle).reset().play(); }
+    if (this.page === 'shop') this.glide(420);
+  }
+
+  // ---- camera ----
+  private area(): { x: number; y: number; w: number; h: number } {
+    const a = this.slot?.getBoundingClientRect(), c = this.canvas.getBoundingClientRect();
+    return a?.width ? { x: a.x - c.x, y: a.y - c.y, w: a.width, h: a.height } : { x: 0, y: 0, w: this.W, h: this.H };
+  }
+  private wanted(): Pose {
+    const r = this.area();
+    if (this.page === 'map') return { eye: this.mapAt.clone().addScaledVector(MAP_DIR, this.zoom * Math.max(1, (0.75 * r.h) / r.w)), at: this.mapAt.clone(), shift: new Vector2(r.x + r.w / 2 - this.W / 2, r.y + r.h / 2 - this.H / 2) };
+    const set = this.sets.get(this.page!)!, dir = set.dir.clone().applyAxisAngle(v(0, 1, 0), this.turn);
+    if (!set.points.length) return this.pose;
+    const p = fitPose(this.camera, set.points, dir, r, this.W, this.H);
+    applyPose(this.camera, this.pose, this.W, this.H);
+    return p;
+  }
+  private glide(length: number, to: Pose = this.wanted()): void {
+    applyPose(this.camera, this.pose, this.W, this.H);
+    if (calm.matches || !length) { this.pose = to; this.from = null; applyPose(this.camera, to, this.W, this.H); }
+    else { this.from = this.pose; this.goal = to; this.moveStart = performance.now(); this.moveLength = length; }
+    this.dirty = true;
+    this.run();
+  }
+  private resize(enter = false): void {
+    const { clientWidth: w, clientHeight: h } = this.canvas;
+    if (!w || !h || !this.page) return;
+    if (w !== this.W || h !== this.H) {
+      this.W = w; this.H = h;
+      this.renderer.setPixelRatio(dpr());
+      this.renderer.setSize(w, h, false);
+    }
+    const set = this.sets.get(this.page), settle = () => {
+      if (this.lib.dead) return;
+      const to = this.wanted();
+      // A new page starts a step further back and moves in.
+      if (enter) this.pose = { eye: to.eye.clone().addScaledVector(to.eye.clone().sub(to.at), 0.16), at: to.at, shift: to.shift };
+      this.glide(enter ? 700 : 0, to);
+    };
+    if (enter) { const page = this.page; void set?.ready.then(() => { if (this.page === page) settle(); }); } else settle();
+  }
+
+  // ---- input ----
+  private listen(el: HTMLElement): void {
+    const down = new Map<number, { x: number; y: number }>();
+    let moved = 0, gap = 0;
+    el.addEventListener('pointerdown', (e) => { if (e.button) return; down.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (down.size === 1) moved = 0; gap = 0; });
+    el.addEventListener('pointermove', (e) => {
+      const p = down.get(e.pointerId);
+      if (!p) return;
+      const dx = e.clientX - p.x, dy = e.clientY - p.y;
+      moved += Math.abs(dx) + Math.abs(dy);
+      if (moved < 8) { p.x = e.clientX; p.y = e.clientY; return; }
+      if (!el.hasPointerCapture(e.pointerId)) el.setPointerCapture(e.pointerId);
+      if (down.size === 2) {
+        p.x = e.clientX; p.y = e.clientY;
+        const [a, b] = [...down.values()], d = Math.hypot(a.x - b.x, a.y - b.y);
+        if (gap) this.scale(gap / d);
+        gap = d;
+        return;
+      }
+      if (this.page === 'map') { const a = this.ground(p.x, p.y), b = this.ground(e.clientX, e.clientY); if (a && b) this.pan(a.x - b.x, a.z - b.z); }
+      else { this.turn = Math.max(-0.6, Math.min(0.6, this.turn - dx * 0.004)); this.glide(0); }
+      p.x = e.clientX; p.y = e.clientY;
+    });
+    const up = (e: PointerEvent) => { down.delete(e.pointerId); gap = 0; };
+    el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
+    el.addEventListener('click', (e) => { if (moved >= 8) { e.preventDefault(); e.stopPropagation(); } }, true); // a drag is not a tap
+    if (this.page === 'map') el.addEventListener('wheel', (e) => { e.preventDefault(); if (e.ctrlKey) this.scale(Math.exp(e.deltaY * 0.01)); else this.pan(-e.deltaX * 0.06, -e.deltaY * 0.06); }, { passive: false });
+  }
+  private ground(x: number, y: number): Vector3 | null {
+    const c = this.canvas.getBoundingClientRect(), ray = new Raycaster(), hit = v(0, 0, 0);
+    ray.setFromCamera(new Vector2(((x - c.x) / this.W) * 2 - 1, 1 - ((y - c.y) / this.H) * 2), this.camera);
+    return ray.ray.intersectPlane(new Plane(v(0, 1, 0), 0), hit);
+  }
+  private pan(x: number, z: number): void {
+    const all = [...this.tokens.values()].map((t) => t.at);
+    if (!all.length) return;
+    this.mapAt.x = Math.max(Math.min(...all.map((p) => p.x)), Math.min(Math.max(...all.map((p) => p.x)), this.mapAt.x + x));
+    this.mapAt.z = Math.max(Math.min(...all.map((p) => p.z)), Math.min(Math.max(...all.map((p) => p.z)), this.mapAt.z + z));
+    this.glide(0);
+  }
+  /** Zooms the map; more than 1 shows more of it. */
+  scale(k: number): void { this.zoom = Math.max(42, Math.min(130, this.zoom * k)); if (this.page === 'map') this.glide(0); }
+
+  // ---- drawing ----
+  private run(): void { if (!this.frame && !this.lib.dead) this.frame = requestAnimationFrame(this.tick); }
+  /** Idle animation runs at 30 frames per second, camera moves at full speed, and nothing runs under a dialog. */
+  private tick = (now: number): void => {
+    this.frame = 0;
+    if (this.lib.dead || !this.canvas.isConnected || !this.page) return;
+    const busy = this.from !== null || this.tweens.active || this.dirty;
+    if (!calm.matches || busy) this.run();
+    if (!busy && (now - this.last < 31 || document.querySelector('dialog[open]'))) return;
+    const dt = Math.min(0.1, (now - this.last) / 1000), set = this.sets.get(this.page)!;
+    this.last = now; this.dirty = false;
+    if (this.from) {
+      const t = Math.min(1, (now - this.moveStart) / this.moveLength);
+      this.pose = mixPose(this.from, this.goal, ease(Math.max(0, t)));
+      if (t >= 1) this.from = null;
+    }
+    applyPose(this.camera, this.pose, this.W, this.H);
+    if (!calm.matches) for (const m of set.mixers) m.update(dt);
+    this.tweens.run(now);
+    if (this.page === 'map') this.follow(now, set);
+    this.renderer.render(set.scene, this.camera);
+  };
+  /** Keeps the HTML buttons on top of their coins. */
+  private follow(now: number, set: Diorama): void {
+    const p = v(0, 0, 0), r = this.area();
+    let near: Token | null = null, best = Infinity;
+    for (const t of this.tokens.values()) {
+      const stand = t.coin.userData.stand as Group | undefined, k = t.pin.next ? 1.35 : 1;
+      if (t.pin.next && stand && !calm.matches) stand.position.y = COIN * 1.35 + Math.abs(Math.sin(now / 420)) * 1.3;
+      const d = t.at.distanceToSquared(this.mapAt);
+      if (d < best) { best = d; near = t; }
+      t.group.visible = d < 200 ** 2;
+      p.copy(t.at).setY((stand?.position.y ?? COIN)).project(this.camera);
+      const x = p.z < 1 ? ((p.x + 1) / 2) * this.W - r.x : -9999, y = ((1 - p.y) / 2) * this.H - r.y;
+      const w = (this.H / Math.tan((this.camera.fov * Math.PI) / 360) / this.camera.position.distanceTo(t.at)) * COIN * k;
+      const { style } = t.pin.button;
+      style.visibility = 'visible';
+      style.width = style.height = `${w}px`; style.transform = `translate(${x - w / 2}px, ${y - w / 2}px)`;
+    }
+    if (near && near.pin.place !== this.place) { this.place = near.pin.place; this.onPlace?.(this.place); }
+    this.liven(set);
+  }
+  destroy(): void {
+    cancelAnimationFrame(this.frame);
+    this.resizer.disconnect();
+    this.lib.dispose();
+    for (const s of this.sets.values()) dispose(s.scene);
+    this.renderer.dispose();
+    this.renderer.forceContextLoss();
+    this.canvas.remove();
+  }
+}
+
+/** A single hero or card on a turntable, for dialogs. Drag to turn it. */
+export class Turntable {
+  readonly canvas = document.createElement('canvas');
+  private renderer: WebGLRenderer; private scene = new Scene(); private camera = new PerspectiveCamera(30, 1, 1, 800);
+  private lib = new Library(); private mixer: AnimationMixer | null = null; private spin = new Group();
+  private last = 0; private held = false; private angle = 0.35;
+
+  constructor(private art: Assets, size: number) {
+    this.canvas.className = 'turntable'; this.canvas.style.width = this.canvas.style.height = `${size}px`;
+    this.renderer = new WebGLRenderer({ canvas: this.canvas, antialias: true, alpha: true, powerPreference: 'low-power' });
+    this.renderer.setPixelRatio(dpr()); this.renderer.setSize(size, size, false);
+    this.scene.add(this.spin);
+    let x = 0;
+    this.canvas.addEventListener('pointerdown', (e) => { this.held = true; x = e.clientX; this.canvas.setPointerCapture(e.pointerId); });
+    this.canvas.addEventListener('pointermove', (e) => { if (!this.held) return; this.angle += (e.clientX - x) * 0.012; x = e.clientX; if (calm.matches) this.draw(this.last); });
+    for (const t of ['pointerup', 'pointercancel'] as const) this.canvas.addEventListener(t, () => { this.held = false; });
+  }
+  async card(c: CardDef): Promise<void> {
+    await this.lib.open();
+    if (c.type === 'spell' || !this.lib.index?.cards[c.id]) { const m = cardMesh(this.art, c, 7); this.spin.add(m); this.frame(v(0, 0, 0), 11); return; }
+    const p = await piece(this.lib, this.art, c, true);
+    if (this.lib.dead) return;
+    const r = Math.max(p.width, p.depth) * 0.62;
+    const base = new Mesh(new CylinderGeometry(r, r * 1.1, 0.8, 48), [basic('#4a3052'), basic(TINT[c.faction]), basic(INK)]); base.position.y = -0.4;
+    this.mixer = p.mixer;
+    this.spin.add(p.body, base, shadow(p.width * 1.1, p.depth * 1.3));
+    this.frame(v(0, p.height / 2 - 0.4, 0), Math.max(p.height + 1.6, r * 2.3));
+  }
+  /** Shows a leader from the waist up. Returns false when there is no model for them. */
+  async leader(id: string): Promise<boolean> {
+    await this.lib.open();
+    const p = await this.lib.place(this.spin, this.lib.index?.leaders[id]?.file);
+    if (!p) return false;
+    this.mixer = new AnimationMixer(p.object);
+    const idle = p.model.clips.find((c) => c.name === 'idle');
+    if (idle) this.mixer.clipAction(idle).play();
+    const { box } = p.model, top = box.max.y, tall = Math.min(top - box.min.y, 46);
+    p.object.position.set(-(box.min.x + box.max.x) / 2, 0, 0);
+    this.frame(v(0, top - tall * 0.5, 0), tall * 1.12);
+    return true;
+  }
+  private frame(at: Vector3, size: number): void {
+    if (this.lib.dead) return;
+    this.camera.position.copy(at).add(v(0, size * 0.32, size * 2)); this.camera.lookAt(at); this.camera.updateMatrixWorld();
+    requestAnimationFrame(this.draw);
+  }
+  private draw = (now: number): void => {
+    if (this.lib.dead) return;
+    if (!this.canvas.isConnected && this.last) { this.destroy(); return; }
+    if (!calm.matches) requestAnimationFrame(this.draw);
+    if (now - this.last < 31 && !calm.matches) return;
+    const dt = Math.min(0.1, (now - this.last) / 1000); this.last = now;
+    if (!calm.matches) this.mixer?.update(dt);
+    // Sways rather than spinning, so the face stays in view until someone turns it.
+    this.spin.rotation.y = this.angle + (calm.matches || this.held ? 0 : Math.sin(now / 1300) * 0.45);
+    this.renderer.render(this.scene, this.camera);
+  };
+  destroy(): void {
+    if (this.lib.dead) return;
+    this.lib.dispose(); dispose(this.scene); this.renderer.dispose(); this.renderer.forceContextLoss();
+  }
+}

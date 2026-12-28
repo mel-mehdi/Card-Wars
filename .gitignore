@@ -1,5 +1,2 @@
 node_modules/
 dist/
-
-# 3D models exported from the installed game
-public/models/

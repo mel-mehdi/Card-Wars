@@ -3,6 +3,7 @@ import { leaderHp } from '../engine/battle';
 import type { Profile, Rewards, SavedDeck } from '../meta/save';
 import { ICON, LAND_NAME, TINT, type Assets } from '../view/assets';
 import { audio, sfx } from '../view/sound';
+import type { ChestKind, Pin, Stage3D, Turntable, View } from '../view/stage3d';
 import { dialog, h, toast } from './dom';
 
 const LANDS: Land[] = ['Corn', 'Plains', 'Swamp', 'Cotton', 'Sand'];
@@ -13,25 +14,107 @@ export class Menus {
   readonly root = h('div', { class: 'menus' });
   private tab: Tab = 'map';
   private filter = { faction: 'All', type: 'All' };
+  // 3D pages
+  private stage: Stage3D | null = null;
+  private starting = false; private awake = false; private failed = false;
+  private slot = h('div'); private pins: Pin[] = [];
+  private featured = ''; private opening = false;
   constructor(private art: Assets, private profile: Profile, private fight: (q: QuestDef) => void, private changeFiles: () => void) {}
 
   render(tab: Tab = this.tab): void {
-    const keep = tab === this.tab ? this.root.querySelector('main')?.scrollTop ?? 0 : 0;
-    this.tab = tab;
+    const scroller = () => this.root.querySelector('.pane') ?? this.root.querySelector('main'), keep = tab === this.tab ? scroller()?.scrollTop ?? 0 : 0, { solid } = this;
+    this.tab = tab; this.awake = true;
     const s = this.profile.save;
     const purse = (icon: string, n: number, name: string) => h('span', { class: 'purse', title: name }, this.art.spriteEl(icon, 24), h('b', {}, n.toLocaleString()), h('span', { class: 'sr' }, name));
-    const main = h('main', {}, ...this[tab]());
+    const main = h('main', { class: solid ? `solid ${tab}` : undefined }, ...(solid ? this.solidPage(tab) : this[tab]()));
+    this.root.classList.toggle('deep', solid);
     this.root.replaceChildren(
+      ...(solid && this.stage ? [this.stage.canvas] : []),
       h('header', {},
-        h('nav', { 'aria-label': 'Sections' }, ...(Object.keys(TABS) as Tab[]).map((t) => h('button', { class: 'tab', 'aria-current': t === tab ? 'page' : undefined, onclick: () => { sfx('tap'); this.render(t); } }, TABS[t]))),
+        h('nav', { 'aria-label': 'Sections' }, ...(Object.keys(TABS) as Tab[]).map((t) => h('button', { class: 'tab', 'aria-current': t === tab ? 'page' : undefined, onclick: () => { sfx('tap'); this.render(t); if (t === 'map') this.focusCurrent(); } }, TABS[t]))),
         h('div', { class: 'purses' }, purse('UI_Coin_Icon', s.coins, 'coins'), purse('UI_Gem_Icon', s.gems, 'gems'))),
       main);
-    main.scrollTop = keep;
+    scroller()!.scrollTop = keep;
+    if (solid) void this.showStage(); else this.sleep(true);
   }
   /** Scrolls to the next unbeaten duel, for use once the screen is attached. */
-  focusCurrent(): void { this.root.querySelector('.quest.next')?.scrollIntoView({ block: 'center' }); }
+  focusCurrent(): void { const next = this.pins.find((p) => p.next); if (this.solid && next) this.stage?.travel(next.id); this.root.querySelector('.quest.next')?.scrollIntoView({ block: 'center' }); }
   private stars(n: number, size: number): HTMLElement { return h('span', { class: 'stars', role: 'img', 'aria-label': `${n} of 3 stars` }, ...[0, 1, 2].map((i) => this.art.spriteEl(i < n ? 'UI_Star_Full' : 'UI_Star_Empty', size))); }
   private grid(cards: CardDef[], width = 108): HTMLElement { return h('div', { class: 'cards' }, ...cards.map((c) => h('button', { class: 'card-btn', onclick: () => void this.inspect(c) }, this.art.cardEl(c, width)))); }
+
+  // ---- 3D pages ----
+  private get solid(): boolean { return this.profile.save.settings.board3d && !this.failed; }
+  /** Stops the 3D scene, for example during a duel, so only one runs at a time. */
+  sleep(awake = false): void { this.awake = awake; this.stage?.destroy(); this.stage = null; }
+  /** The same content as the flat page, arranged around an open area for the scene. */
+  private solidPage(tab: Tab): Node[] {
+    this.slot = h('div', { class: 'slot3d' }, this.stage ? null : h('p', { class: 'wait' }, 'Loading the 3D view'));
+    if (tab !== 'map') return [this.slot, h('div', { class: 'pane' }, ...this[tab]())];
+    const p = this.profile, places = [...new Map(p.data.quests.map((q) => [q.place, q.placeName]))];
+    this.pins = p.data.quests.map((q) => {
+      const open = p.unlocked(q), stars = p.stars(q), foe = p.leaderById.get(q.leader)!;
+      const button = h('button', { class: 'pin', disabled: !open, title: `Duel ${q.id}: ${foe.name}`, 'aria-label': `Duel ${q.id}, ${foe.name}${open ? `, ${stars} of 3 stars` : ', locked'}`, onclick: () => void this.questDialog(q),
+        onfocus: () => { if (button.matches(':focus-visible')) this.stage?.travel(q.id); } });
+      return { id: q.id, art: foe.art, open, stars, next: open && !stars, place: q.place, button };
+    });
+    this.slot.append(...this.pins.map((x) => x.button));
+    return [this.slot,
+      h('div', { class: 'places', role: 'group', 'aria-label': 'Places' }, ...places.map(([place, name]) => h('button', { class: 'mini', 'data-place': place, onclick: () => { const here = this.pins.filter((x) => x.place === place); this.stage?.travel((here.find((x) => x.next) ?? here[0]).id); } }, name))),
+      h('div', { class: 'zoom' }, h('button', { class: 'mini', 'aria-label': 'Zoom in', onclick: () => this.stage?.scale(0.8) }, '+'), h('button', { class: 'mini', 'aria-label': 'Zoom out', onclick: () => this.stage?.scale(1.25) }, '−'))];
+  }
+  private view(): View {
+    const p = this.profile, card = (id: string) => p.cardById.get(id);
+    if (this.tab === 'map') return { page: 'map', pins: this.pins };
+    if (this.tab === 'deck') {
+      // Each lane shows the strongest creature of the deck that can stand there.
+      const left = [...new Set(p.expand(p.deck.cards))].filter((c) => c.type === 'creature').sort((a, b) => b.rarity - a.rarity || b.cost - a.cost);
+      const cast = p.deck.lands.map((land) => { const i = left.findIndex((c) => c.faction === land || c.faction === 'Universal'); return i < 0 ? null : left.splice(i, 1)[0]; });
+      return { page: 'deck', leader: p.deck.leader, lands: [...p.deck.lands], cast };
+    }
+    if (this.tab === 'forge') {
+      const r = p.data.recipes.find((x) => x.card === this.featured && p.recipeOpen(x));
+      return { page: 'forge', card: r ? card(r.card) ?? null : null, parts: r ? r.parts.flatMap(([id]) => card(id) ?? []) : [] };
+    }
+    return this.tab === 'shop' ? { page: 'shop' } : { page: 'settings', leader: p.deck.leader };
+  }
+  private async showStage(): Promise<void> {
+    try {
+      if (!this.stage) {
+        if (this.starting) return;
+        this.starting = true;
+        const { Stage3D } = await import('../view/stage3d'), stage = new Stage3D(this.art);
+        await stage.open();
+        if (!this.awake || !this.solid) { stage.destroy(); return; }
+        this.stage = stage;
+        stage.onLost = () => this.flatten('The 3D pages stopped working, so the flat pages are shown.');
+        stage.onPlace = (place) => { for (const b of this.root.querySelectorAll<HTMLElement>('.places button')) { const on = b.dataset.place === place; b.setAttribute('aria-pressed', String(on)); if (on) b.parentElement!.scrollTo({ left: b.offsetLeft - b.parentElement!.clientWidth / 2 + b.offsetWidth / 2 }); } };
+        this.root.prepend(stage.canvas);
+      }
+      const { slot } = this;
+      await this.stage.show(this.view(), slot);
+      slot.querySelector('.wait')?.remove();
+    } catch (e) {
+      console.warn('3D pages unavailable', e);
+      this.flatten('This device could not show the 3D pages, so the flat pages are shown.');
+    } finally { this.starting = false; }
+  }
+  /** Falls back to the flat pages until the next visit, without changing the setting. */
+  private flatten(why: string): void {
+    if (this.failed) return;
+    this.failed = true; this.sleep(this.awake);
+    if (this.awake) { toast(why); this.render(); }
+  }
+  /** A turntable that replaces a flat picture as soon as its model is ready. */
+  private figure(size: number, flat: HTMLElement, load: (t: Turntable) => Promise<boolean | void>): HTMLElement {
+    if (!this.solid) return flat;
+    const box = h('div', { class: 'figure', style: `width:${size}px;height:${size}px` }, flat);
+    void import('../view/stage3d').then(async ({ Turntable }) => {
+      if (!box.isConnected) return;
+      const t = new Turntable(this.art, size);
+      if ((await load(t)) !== false && box.isConnected) box.replaceChildren(t.canvas); else t.destroy();
+    }).catch(() => undefined);
+    return box;
+  }
 
   // ---- campaign ----
   private map(): Node[] {
@@ -48,7 +131,7 @@ export class Menus {
     sfx('tap');
     const p = this.profile, foe = p.leaderById.get(q.leader)!, best = p.stars(q), problem = p.deckProblem(), award = q.award && !(q.award in p.save.leaders) ? p.leaderById.get(q.award) : null;
     const go = await dialog<boolean>(`Duel ${q.id}: ${foe.name}`, (close) => [
-      h('div', { class: 'versus' }, this.art.spriteEl(foe.art, 120, 120, true), h('div', {},
+      h('div', { class: 'versus' }, this.figure(170, this.art.spriteEl(foe.art, 120, 120, true), (t) => t.leader(q.leader)), h('div', {},
         h('p', {}, `Level ${q.level}, ${leaderHp(foe, q.level)} health`), h('p', {}, foe.desc),
         h('p', { class: 'meta' }, `Wins ${q.coins[0]} to ${q.coins[1]} coins and ${Math.floor(q.xp[0])} to ${Math.floor(q.xp[1])} XP.${award ? ` First win also unlocks ${award.name}.` : ''}`))),
       h('h3', {}, 'Star goals'), h('ul', { class: 'goals' }, ...q.conditions.map((id) => h('li', {}, p.data.conditions[id]?.desc ?? id))),
@@ -111,7 +194,7 @@ export class Menus {
   }
   private async inspect(c: CardDef): Promise<void> {
     const p = this.profile, spare = p.spare(c.id);
-    const sold = await dialog<boolean>(c.name, (close) => [h('div', { class: 'versus' }, this.art.cardEl(c, 180), h('div', {},
+    const sold = await dialog<boolean>(c.name, (close) => [h('div', { class: 'versus' }, this.art.cardEl(c, this.solid ? 140 : 180), this.solid && c.type !== 'spell' ? this.figure(170, h('span'), (t) => t.card(c)) : null, h('div', {},
       h('p', { class: 'meta' }, `${LAND_NAME[c.faction]} ${c.type}, rarity ${c.rarity}, costs ${c.cost} magic`), c.type === 'creature' ? h('p', { class: 'meta' }, `Attack ${c.atk}, defense ${c.def}, floop costs ${c.floop}`) : null, h('p', {}, c.desc),
       h('p', { class: 'meta' }, `You own ${p.save.cards[c.id] ?? 0}; ${Math.max(0, spare)} not used by a deck.`))),
       h('div', { class: 'row' }, h('button', { class: 'btn grey', onclick: () => close(false) }, 'Close'), spare > 0 ? h('button', { class: 'btn gold', onclick: () => close(true) }, `Sell one for ${c.sale} coins`) : null)]);
@@ -123,25 +206,36 @@ export class Menus {
     const p = this.profile;
     const chest = (kind: 'Normal' | 'Premium', art: string, name: string, text: string) => {
       const price = p.chestPrice(kind), unit = kind === 'Normal' ? 'coins' : 'gems', short = price - p.save[unit];
-      return h('article', { class: 'chest' }, this.art.spriteEl(art, 150), h('h2', {}, name), h('p', {}, text),
-        h('button', { class: 'btn gold', disabled: short > 0, onclick: () => { const c = p.openChest(kind); if (c) { sfx('win'); this.render(); void dialog('You got a card!', (close) => [this.art.cardEl(c, 200), h('p', {}, c.desc), h('div', { class: 'row' }, h('button', { class: 'btn green', onclick: () => close(true) }, 'Nice'))]); } } }, `Open for ${price} ${unit}`),
+      return h('article', { class: 'chest' }, this.solid ? null : this.art.spriteEl(art, 150), h('h2', {}, name), h('p', {}, text),
+        h('button', { class: 'btn gold', disabled: short > 0 || this.opening, onclick: () => void this.openChest(kind) }, `Open for ${price} ${unit}`),
         short > 0 ? h('p', { class: 'meta' }, `You need ${short} more ${unit}.`) : null);
     };
     return [h('div', { class: 'chests' }, chest('Normal', 'Prize_Chest_Gold', 'Card chest', 'One random card. Win duels or sell spare cards for coins.'), chest('Premium', 'Prize_Chest_Gems', 'Gem chest', 'One random card with better odds for rare ones. Each new star earns a gem.'))];
   }
+  private async openChest(kind: ChestKind): Promise<void> {
+    const c = this.profile.openChest(kind);
+    if (!c) return;
+    this.opening = true; this.render();
+    try { await this.stage?.openChest(kind); } finally { this.opening = false; }
+    sfx('win');
+    await dialog('You got a card!', (close) => [h('div', { class: 'versus' }, this.art.cardEl(c, this.solid ? 160 : 200), this.solid && c.type !== 'spell' ? this.figure(200, h('span'), (t) => t.card(c)) : null), h('p', {}, c.desc), h('div', { class: 'row' }, h('button', { class: 'btn green', onclick: () => close(true) }, 'Nice'))]);
+    this.stage?.closeChests();
+    if (this.awake) this.render();
+  }
   private forge(): Node[] {
     const p = this.profile, open = p.data.recipes.filter((r) => p.recipeOpen(r) && p.cardById.has(r.card)).sort((a, b) => Number(p.canForge(b)) - Number(p.canForge(a)));
-    const locked = p.data.recipes.length - open.length;
+    const locked = p.data.recipes.length - open.length, feature = (id: string) => { if (this.solid && id !== this.featured) { this.featured = id; void this.showStage(); } };
+    if (!open.some((r) => r.card === this.featured)) this.featured = open[0]?.card ?? '';
     return [h('p', {}, `Combine spare cards into new ones. ${locked ? `${locked} more recipes unlock as you win duels.` : ''}`),
-      h('div', { class: 'recipes' }, ...open.map((r) => { const c = p.cardById.get(r.card)!; return h('article', { class: 'recipe' }, h('button', { class: 'card-btn', onclick: () => void this.inspect(c) }, this.art.cardEl(c, 96)), h('div', {}, h('h3', {}, c.name),
+      h('div', { class: 'recipes' }, ...open.map((r) => { const c = p.cardById.get(r.card)!; return h('article', { class: 'recipe', onpointerenter: () => feature(r.card), onfocusin: () => feature(r.card), onclick: () => feature(r.card) }, h('button', { class: 'card-btn', onclick: () => void this.inspect(c) }, this.art.cardEl(c, 96)), h('div', {}, h('h3', {}, c.name),
         h('ul', {}, ...r.parts.map(([id, n]) => { const have = Math.max(0, p.spare(id)); return h('li', { class: have >= n ? 'met' : 'unmet' }, `${p.cardById.get(id)?.name ?? id}: ${have} of ${n}`); })),
-        h('button', { class: 'btn gold', disabled: !p.canForge(r), onclick: () => { if (p.forge(r)) { sfx('win'); toast(`Forged ${c.name}`); this.render(); } } }, `Forge for ${r.cost} coins`))); }))];
+        h('button', { class: 'btn gold', disabled: !p.canForge(r), onclick: () => { if (p.forge(r)) { sfx('win'); toast(`Forged ${c.name}`); this.render(); this.stage?.forged(); } } }, `Forge for ${r.cost} coins`))); }))];
   }
 
   private settings(): Node[] {
     const p = this.profile, s = p.save.settings;
-    const toggle = (key: keyof typeof s, name: string, text: string) => h('label', { class: 'toggle' }, h('input', { type: 'checkbox', checked: s[key], onchange: (e: Event) => { s[key] = (e.target as HTMLInputElement).checked; audio.on = s.sound; p.persist(); } }), h('span', {}, h('b', {}, name), h('br'), text));
-    return [h('div', { class: 'settings' }, toggle('board3d', '3D board', 'Turn off for the flat 2D board, which uses less battery and data.'), toggle('sound', 'Sound effects', 'Short synthesised sounds during duels.'), toggle('relaxed', 'Relaxed battle ring', 'Spins 3.5 times slower than in the original game.'), toggle('auto', 'Auto battle', 'Skips the ring: your attacks always hit, and you never block.'),
+    const toggle = (key: keyof typeof s, name: string, text: string) => h('label', { class: 'toggle' }, h('input', { type: 'checkbox', checked: s[key], onchange: (e: Event) => { s[key] = (e.target as HTMLInputElement).checked; audio.on = s.sound; p.persist(); if (key === 'board3d') { this.failed = false; this.render(); } } }), h('span', {}, h('b', {}, name), h('br'), text));
+    return [h('div', { class: 'settings' }, toggle('board3d', '3D graphics', 'Pages and duels in 3D. Turn off for flat ones, which use less battery and data.'), toggle('sound', 'Sound effects', 'Short synthesised sounds during duels.'), toggle('relaxed', 'Relaxed battle ring', 'Spins 3.5 times slower than in the original game.'), toggle('auto', 'Auto battle', 'Skips the ring: your attacks always hit, and you never block.'),
       this.art.local ? h('button', { class: 'btn', onclick: () => this.changeFiles() }, 'Replace game files') : null,
       h('button', { class: 'btn red', onclick: async () => { if (await dialog<boolean>('Erase all progress?', (close) => [h('p', {}, 'This deletes your cards, decks, heroes and stars in this browser. It cannot be undone.'), h('div', { class: 'row' }, h('button', { class: 'btn red', onclick: () => close(true) }, 'Erase progress'), h('button', { class: 'btn grey', onclick: () => close(false) }, 'Keep it'))])) { p.reset(); audio.on = true; toast('Progress erased'); this.render(); } } }, 'Erase progress'))];
   }
