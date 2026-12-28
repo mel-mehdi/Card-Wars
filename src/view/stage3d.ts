@@ -1,9 +1,10 @@
 import {
-  AnimationMixer, CircleGeometry, Color, CylinderGeometry, Group, LoopOnce, Matrix4, Mesh, MeshBasicMaterial, PerspectiveCamera, Plane, PlaneGeometry, Quaternion, Raycaster, Scene, Vector2, Vector3, WebGLRenderer,
+  AnimationMixer, CircleGeometry, Color, CylinderGeometry, Fog, Group, LoopOnce, Mesh, MeshBasicMaterial, PerspectiveCamera, Plane, PlaneGeometry, Raycaster, RingGeometry, Scene, Vector2, Vector3, WebGLRenderer,
   type AnimationClip, type Object3D,
 } from 'three';
 import type { CardDef, Land } from '../engine/types';
 import { dpr, INK, label, roundRect, TINT, type Assets } from './assets';
+import { clouds, HAZE, mapLand, type MapLand } from './map3d';
 import { applyPose, basic, calm, cardMesh, dispose, ease, easeOut, fitPose, GROUND, LAND_X, landscape, LANE_Z, Library, mixPose, paint, piece, seatLeader, shadow, Tweens, woodTable, type Pose } from './kit3d';
 
 export interface Pin { id: number; art: string; open: boolean; next: boolean; stars: number; place: string; button: HTMLElement }
@@ -14,7 +15,7 @@ export type View =
   | { page: 'forge'; card: CardDef | null; parts: CardDef[] }
   | { page: 'settings'; leader: string };
 type Page = View['page'];
-interface Token { pin: Pin; group: Group; coin: Group; look: string; at: Vector3 }
+interface Token { pin: Pin; group: Group; coin: Group; look: string; at: Vector3; stand: Object3D; size: number }
 interface Diorama { scene: Scene; mixers: AnimationMixer[]; points: Vector3[]; dir: Vector3; low: number; leader?: string; ready: Promise<void> }
 interface Chest { object: Object3D; mixer: AnimationMixer; clips: AnimationClip[] }
 export type ChestKind = 'Normal' | 'Premium';
@@ -22,9 +23,7 @@ export type ChestKind = 'Normal' | 'Premium';
 const v = (x: number, y: number, z: number): Vector3 => new Vector3(x, y, z);
 /** Table top without the game board on it. */
 const TABLE = -3.4;
-const MAP_DIR = v(0, 0.92, -0.72).normalize(), COIN = 3.3;
-/** The map camera never turns, so coins can face it once and for all. */
-const FACING = new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(MAP_DIR, v(0, 0, 0), v(0, 1, 0)));
+const COIN = 2.5, NEAR = 40, FAR = 135;
 /** Creatures that live along the road, by campaign place. */
 const LOCALS: Record<string, string[]> = {
   TreeFort: ['nicetree', 'lovebird', 'axey'], Picnic: ['cow', 'pig', 'farmertom'], Candy: ['snownice', 'sugarimp', 'wallofchocolate'], BeachParty: ['sandcastle', 'sandshark', 'peachdjini'],
@@ -46,13 +45,13 @@ export class Stage3D {
   private slot: HTMLElement | null = null;
   private W = 1; private H = 1;
   private pose: Pose = { eye: v(40, 30, 0), at: v(0, 0, 0), shift: new Vector2() };
-  private from: Pose | null = null; private goal: Pose = this.pose; private moveStart = 0; private moveLength = 1;
+  private from: Pose | null = null; private soft = true; private goal: Pose = this.pose; private moveStart = 0; private moveLength = 1;
   private frame = 0; private last = 0; private dirty = true;
   private resizer = new ResizeObserver(() => this.resize());
   /** How far the visitor has turned the scene. */
   private turn = 0;
   // Map
-  private tokens = new Map<number, Token>(); private mapAt = v(0, 0, 0); private zoom = 74; private place = ''; private livened = new Set<string>();
+  private tokens = new Map<number, Token>(); private mapAt = v(0, 0, 0); private zoom = 66; private land: MapLand | null = null; private sky: ReturnType<typeof clouds> | null = null; private place = ''; private livened = new Set<string>(); private dwellers: Vector3[] = [];
   // Deck and forge
   private lands = new Map<number, { land: string; object: Object3D | null }>(); private cast = new Map<string, { id: string; group: Group; mixer: AnimationMixer | null }>(); private leader = ''; private seated: { object: Object3D; mixer: AnimationMixer } | null = null;
   private chests: Partial<Record<ChestKind, Chest>> = {};
@@ -145,19 +144,22 @@ export class Stage3D {
 
   // ---- map ----
   private async map(set: Diorama, pins: Pin[]): Promise<void> {
-    const land = await this.lib.place(set.scene, 'm_map');
+    const { scene } = set;
+    scene.background = new Color(HAZE); scene.fog = new Fog(HAZE, 90, 260);
+    const model = await this.lib.model('m_map');
     if (this.lib.dead) return;
-    set.scene.background = new Color('#2d6f7a');
-    land?.object.updateMatrixWorld(true);
+    if (model) { this.land = mapLand(model.scene); scene.add(this.land.group); }
     pins.forEach((pin, i) => {
-      const node = land?.object.getObjectByName(`Q${String(pin.id).padStart(4, '0')}`), at = v(0, 0, 0);
-      if (node) node.getWorldPosition(at);
+      const node = model?.scene.getObjectByName(`Q${String(pin.id).padStart(4, '0')}`), at = v(0, 0, 0);
+      if (node) node.getWorldPosition(at).setY(0);
       else { const row = Math.floor(i / 5), step = i % 5; at.set((row % 2 ? 2 - step : step - 2) * 11 * -1, 0, -row * 12); } // no map model: a winding road
       const group = new Group(), coin = new Group();
-      group.position.copy(at); group.add(coin); set.scene.add(group);
-      this.tokens.set(pin.id, { pin, group, coin, look: '', at });
+      group.position.copy(at); group.add(coin); scene.add(group);
+      this.tokens.set(pin.id, { pin, group, coin, look: '', at, stand: coin, size: COIN });
     });
-    if (!land) this.road(set.scene);
+    if (!this.land) this.road(scene);
+    this.sky = clouds(paint(64, 64, (g) => { const c = g.createRadialGradient(32, 32, 6, 32, 32, 32); c.addColorStop(0, 'rgba(40,40,70,.6)'); c.addColorStop(1, 'rgba(40,40,70,0)'); g.fillStyle = c; g.fillRect(0, 0, 64, 64); }));
+    scene.add(this.sky.group);
     const next = pins.find((p) => p.next) ?? pins.at(-1)!;
     this.mapAt.copy(this.tokens.get(next.id)!.at);
   }
@@ -178,27 +180,38 @@ export class Stage3D {
       if (look === t.look) continue;
       t.look = look;
       dispose(t.coin); t.coin.clear();
-      const face = paint(192, 192, (g) => {
-        const c = 96;
-        g.fillStyle = INK; g.fillRect(0, 0, 192, 192);
-        g.save(); g.beginPath(); g.arc(c, c, 84, 0, 7); g.clip();
-        if (!pin.open) g.filter = 'grayscale(1) brightness(.62)';
-        this.art.cover(g, pin.art, 8, 8, 176, 176);
+      // A duel still to come is a numbered stone in the road; the others are coins standing on a base.
+      const k = pin.next ? 1.45 : 1, name = (g: CanvasRenderingContext2D, y: number, size: number, color: string) => label(g, String(pin.id), 96, y, size, color, 'center', 0);
+      if (!pin.open) {
+        const top = paint(192, 192, (g) => { g.fillStyle = '#8d8478'; g.fillRect(0, 0, 192, 192); g.beginPath(); g.arc(96, 96, 78, 0, 7); g.lineWidth = 8; g.strokeStyle = '#6a6259'; g.stroke(); name(g, 99, 84, '#fff'); });
+        const lid = new Mesh(new CircleGeometry(1.9, 32), new MeshBasicMaterial({ map: top }));
+        lid.rotation.set(-Math.PI / 2, 0, Math.PI); lid.position.y = 0.72;
+        const stone = new Mesh(new CylinderGeometry(1.9, 2.15, 0.7, 32), basic('#4d463f')); stone.position.y = 0.36;
+        t.coin.add(shadow(5.6, 5), stone, lid);
+        t.stand = lid; t.size = 2.1;
+        continue;
+      }
+      const face = paint(256, 256, (g) => {
+        g.fillStyle = INK; g.fillRect(0, 0, 256, 256);
+        g.save(); g.beginPath(); g.arc(128, 128, 112, 0, 7); g.clip();
+        this.art.cover(g, pin.art, 12, 12, 232, 232);
         g.restore();
-        g.beginPath(); g.arc(c, c, 85, 0, 7); g.lineWidth = 12; g.strokeStyle = pin.next ? '#ffd23f' : pin.open ? '#fffaf0' : '#7d7488'; g.stroke();
-        if (pin.open && !pin.next) for (let i = 0; i < 3; i++) this.art.fit(g, i < pin.stars ? 'UI_Star_Full' : 'UI_Star_Empty', 42 + i * 36, 138, 38, 38);
-        roundRect(g, c - 34, 6, 68, 42, 14); g.fillStyle = INK; g.fill();
-        label(g, String(pin.id), c, 29, 34, pin.open ? '#fff' : '#b9b0c4', 'center', 0);
+        g.beginPath(); g.arc(128, 128, 115, 0, 7); g.lineWidth = 18; g.strokeStyle = pin.next ? '#ffd23f' : '#fffaf0'; g.stroke();
+        roundRect(g, 82, 4, 92, 58, 20); g.fillStyle = INK; g.fill();
+        g.save(); g.translate(32, 0); name(g, 35, 48, '#fff'); g.restore();
       });
-      const rim = new Mesh(new CylinderGeometry(COIN, COIN, 0.8, 40).rotateX(Math.PI / 2), basic(pin.next ? '#c8860d' : pin.open ? '#5a4636' : '#3c3446'));
-      const front = new Mesh(new CircleGeometry(COIN, 40), new MeshBasicMaterial({ map: face }));
-      front.position.z = 0.42;
-      const stand = new Group();
+      const stand = new Group(), rim = new Mesh(new CylinderGeometry(COIN, COIN, 0.7, 48).rotateX(Math.PI / 2), basic(pin.next ? '#c8860d' : '#5a4636')), front = new Mesh(new CircleGeometry(COIN, 48), new MeshBasicMaterial({ map: face }));
+      front.position.z = 0.36;
       stand.add(rim, front);
-      stand.quaternion.copy(FACING); stand.position.y = COIN * 0.98;
-      if (pin.next) stand.scale.setScalar(1.35);
-      t.coin.add(shadow(COIN * 2.4, COIN * 2), stand);
-      t.coin.userData.stand = stand;
+      if (!pin.next) for (let i = 0; i < 3; i++) {
+        const star = new Mesh(new PlaneGeometry(1.75, 1.75), new MeshBasicMaterial({ map: paint(64, 64, (g) => this.art.fit(g, i < pin.stars ? 'UI_Star_Full' : 'UI_Star_Empty', 2, 2, 60, 60)), transparent: true, alphaTest: 0.3 }));
+        star.position.set((i - 1) * 1.7, -COIN * (i === 1 ? 0.95 : 0.8), 0.6); stand.add(star);
+      }
+      stand.rotation.set(-0.3, Math.PI, 0, 'YXZ'); stand.position.y = COIN * k + 0.9; stand.scale.setScalar(k);
+      const base = new Mesh(new CylinderGeometry(1.7 * k, 2 * k, 0.8, 40), [basic(pin.next ? '#a86a08' : '#4a3a2e'), basic(pin.next ? '#ffd23f' : '#d9c8a8'), basic(INK)]); base.position.y = 0.42;
+      t.coin.add(shadow(COIN * 2.7 * k, COIN * 1.9 * k), base, stand);
+      if (pin.next) { const glow = new Mesh(new RingGeometry(3.4, 4.1, 48).rotateX(-Math.PI / 2), new MeshBasicMaterial({ color: '#fff3b0', transparent: true, depthWrite: false })); glow.position.y = 0.3; glow.name = 'glow'; t.coin.add(glow); }
+      t.stand = stand; t.size = COIN * k;
     }
     this.liven(set);
   }
@@ -209,15 +222,19 @@ export class Stage3D {
       if (this.livened.has(place) || !road.some((t) => t.at.distanceTo(this.mapAt) < 48)) continue;
       this.livened.add(place);
       files.forEach(async (name, i) => {
-        // Beside a node, on the side its neighbours leave free.
-        const at = Math.floor(((i + 0.5) / files.length) * road.length), here = road[at].at, a = road[at - 1]?.at ?? here, b = road[at + 1]?.at ?? here;
-        const side = v(b.z - a.z, 0, a.x - b.x).normalize(), spots = [side, side.clone().negate()].map((d) => here.clone().addScaledVector(d, 9.5));
-        const room = (p: Vector3) => Math.min(...[...this.tokens.values()].map((t) => t.at.distanceTo(p)));
-        const spot = room(spots[0]) > room(spots[1]) ? spots[0] : spots[1];
-        if (room(spot) < 6) return;
-        const p = await this.prop(`c_${name}`, spot.setY(0.6), 8, set, Math.PI);
+        // Near its part of the road, in the most open spot that hides neither a coin nor the scenery.
+        const here = road[Math.floor(((i + 0.5) / files.length) * road.length)].at, all = [...[...this.tokens.values()].map((t) => t.at), ...this.dwellers];
+        let spot = here, best = 0;
+        for (const r of [7, 10, 13, 16, 20]) for (let a = 0; a < 12; a++) {
+          const p = v(here.x + Math.cos((a * Math.PI) / 6) * r, 0, here.z + Math.sin((a * Math.PI) / 6) * r);
+          // Standing things hide about as much ground behind them as they are tall.
+          const room = Math.min(...all.map((o) => Math.hypot(o.x - p.x, Math.max(0, Math.abs(o.z - p.z) - 5))), (this.land?.clear(p.x, p.z) ?? 9) * 2) - r * 0.08;
+          if (room > best) { best = room; spot = p; }
+        }
+        if (best < 4) return;
+        this.dwellers.push(spot);
+        const p = await this.prop(`c_${name}`, spot, Math.min(7.5, best * 1.3), set, Math.PI);
         if (!p) return;
-        p.object.rotation.set(-0.6, Math.PI, 0, 'YXZ'); // lean back towards the high camera
         this.dirty = true;
       });
     }
@@ -325,14 +342,19 @@ export class Stage3D {
   }
   private wanted(): Pose {
     const r = this.area();
-    if (this.page === 'map') return { eye: this.mapAt.clone().addScaledVector(MAP_DIR, this.zoom * Math.max(1, (0.75 * r.h) / r.w)), at: this.mapAt.clone(), shift: new Vector2(r.x + r.w / 2 - this.W / 2, r.y + r.h / 2 - this.H / 2) };
+    if (this.page === 'map') {
+      // Close up the camera looks across the land; further out it rises for an overview.
+      const k = (this.zoom - NEAR) / (FAR - NEAR), pitch = 0.62 + 0.3 * k, d = this.zoom * Math.max(1, (0.75 * r.h) / r.w);
+      return { eye: this.mapAt.clone().add(v(0, Math.sin(pitch) * d, -Math.cos(pitch) * d)), at: this.mapAt.clone(), shift: new Vector2(r.x + r.w / 2 - this.W / 2, r.y + r.h * 0.54 - this.H / 2) };
+    }
     const set = this.sets.get(this.page!)!, dir = set.dir.clone().applyAxisAngle(v(0, 1, 0), this.turn);
     if (!set.points.length) return this.pose;
     const p = fitPose(this.camera, set.points, dir, r, this.W, this.H, set.low);
     applyPose(this.camera, this.pose, this.W, this.H);
     return p;
   }
-  private glide(length: number, to: Pose = this.wanted()): void {
+  private glide(length: number, to: Pose = this.wanted(), soft = true): void {
+    this.soft = soft;
     applyPose(this.camera, this.pose, this.W, this.H);
     if (calm.matches || !length) { this.pose = to; this.from = null; applyPose(this.camera, to, this.W, this.H); }
     else { this.from = this.pose; this.goal = to; this.moveStart = performance.now(); this.moveLength = length; }
@@ -360,8 +382,8 @@ export class Stage3D {
   // ---- input ----
   private listen(el: HTMLElement): void {
     const down = new Map<number, { x: number; y: number }>();
-    let moved = 0, gap = 0;
-    el.addEventListener('pointerdown', (e) => { if (e.button) return; down.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (down.size === 1) moved = 0; gap = 0; });
+    let moved = 0, gap = 0, speed = v(0, 0, 0), stamp = 0;
+    el.addEventListener('pointerdown', (e) => { if (e.button) return; down.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (down.size === 1) { moved = 0; speed.set(0, 0, 0); } gap = 0; });
     el.addEventListener('pointermove', (e) => {
       const p = down.get(e.pointerId);
       if (!p) return;
@@ -372,33 +394,38 @@ export class Stage3D {
       if (down.size === 2) {
         p.x = e.clientX; p.y = e.clientY;
         const [a, b] = [...down.values()], d = Math.hypot(a.x - b.x, a.y - b.y);
-        if (gap) this.scale(gap / d);
+        if (gap) this.scale(gap / d, 0);
         gap = d;
         return;
       }
-      if (this.page === 'map') { const a = this.ground(p.x, p.y), b = this.ground(e.clientX, e.clientY); if (a && b) this.pan(a.x - b.x, a.z - b.z); }
+      if (this.page === 'map') { const a = this.ground(p.x, p.y), b = this.ground(e.clientX, e.clientY); if (a && b) { const now = performance.now(), dt = Math.max(1, now - stamp); stamp = now; speed.lerp(v((a.x - b.x) / dt, 0, (a.z - b.z) / dt), 0.5); this.pan(a.x - b.x, a.z - b.z); } }
       else { this.turn = Math.max(-0.6, Math.min(0.6, this.turn - dx * 0.004)); this.glide(0); }
       p.x = e.clientX; p.y = e.clientY;
     });
-    const up = (e: PointerEvent) => { down.delete(e.pointerId); gap = 0; };
+    const up = (e: PointerEvent) => {
+      if (!down.delete(e.pointerId)) return;
+      // A flick keeps the map gliding for a moment.
+      if (this.page === 'map' && !down.size && !gap && moved >= 8 && performance.now() - stamp < 60 && !calm.matches) { speed.multiplyScalar(140).clampLength(0, this.zoom * 0.22); this.pan(speed.x, speed.z, 450); }
+      gap = 0;
+    };
     el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
-    el.addEventListener('click', (e) => { if (moved >= 8) { e.preventDefault(); e.stopPropagation(); } }, true); // a drag is not a tap
-    if (this.page === 'map') el.addEventListener('wheel', (e) => { e.preventDefault(); if (e.ctrlKey) this.scale(Math.exp(e.deltaY * 0.01)); else this.pan(-e.deltaX * 0.06, -e.deltaY * 0.06); }, { passive: false });
+    el.addEventListener('click', (e) => { if (moved >= 8 && e.detail) { e.preventDefault(); e.stopPropagation(); } }, true); // a drag is not a tap; keyboard clicks have no detail
+    if (this.page === 'map') el.addEventListener('wheel', (e) => { e.preventDefault(); this.scale(Math.exp(Math.max(-60, Math.min(60, e.deltaY * (e.deltaMode ? 30 : 1))) * (e.ctrlKey ? 0.01 : 0.0028)), 140); }, { passive: false });
   }
   private ground(x: number, y: number): Vector3 | null {
     const c = this.canvas.getBoundingClientRect(), ray = new Raycaster(), hit = v(0, 0, 0);
     ray.setFromCamera(new Vector2(((x - c.x) / this.W) * 2 - 1, 1 - ((y - c.y) / this.H) * 2), this.camera);
     return ray.ray.intersectPlane(new Plane(v(0, 1, 0), 0), hit);
   }
-  private pan(x: number, z: number): void {
+  private pan(x: number, z: number, length = 0): void {
     const all = [...this.tokens.values()].map((t) => t.at);
     if (!all.length) return;
     this.mapAt.x = Math.max(Math.min(...all.map((p) => p.x)), Math.min(Math.max(...all.map((p) => p.x)), this.mapAt.x + x));
     this.mapAt.z = Math.max(Math.min(...all.map((p) => p.z)), Math.min(Math.max(...all.map((p) => p.z)), this.mapAt.z + z));
-    this.glide(0);
+    this.glide(length, undefined, false);
   }
   /** Zooms the map; more than 1 shows more of it. */
-  scale(k: number): void { this.zoom = Math.max(42, Math.min(130, this.zoom * k)); if (this.page === 'map') this.glide(0); }
+  scale(k: number, length = 220): void { this.zoom = Math.max(NEAR, Math.min(FAR, this.zoom * k)); if (this.page === 'map') this.glide(length, undefined, false); }
 
   // ---- drawing ----
   private run(): void { if (!this.frame && !this.lib.dead) this.frame = requestAnimationFrame(this.tick); }
@@ -413,7 +440,7 @@ export class Stage3D {
     this.last = now; this.dirty = false;
     if (this.from) {
       const t = Math.min(1, (now - this.moveStart) / this.moveLength);
-      this.pose = mixPose(this.from, this.goal, ease(Math.max(0, t)));
+      this.pose = mixPose(this.from, this.goal, (this.soft ? ease : easeOut)(Math.max(0, t)));
       if (t >= 1) this.from = null;
     }
     applyPose(this.camera, this.pose, this.W, this.H);
@@ -424,17 +451,21 @@ export class Stage3D {
   };
   /** Keeps the HTML buttons on top of their coins. */
   private follow(now: number, set: Diorama): void {
-    const p = v(0, 0, 0), r = this.area();
+    const p = v(0, 0, 0), r = this.area(), dist = this.camera.position.distanceTo(this.pose.at), reach = dist * 2.4, fog = set.scene.fog as Fog;
+    fog.near = dist * 1.35; fog.far = dist * 3.6;
+    this.sky?.drift(now);
     let near: Token | null = null, best = Infinity;
     for (const t of this.tokens.values()) {
-      const stand = t.coin.userData.stand as Group | undefined, k = t.pin.next ? 1.35 : 1;
-      if (t.pin.next && stand && !calm.matches) stand.position.y = COIN * 1.35 + Math.abs(Math.sin(now / 420)) * 1.3;
+      if (t.pin.next && !calm.matches) {
+        const beat = Math.abs(Math.sin(now / 420)), glow = t.coin.getObjectByName('glow') as Mesh<RingGeometry, MeshBasicMaterial> | undefined;
+        t.stand.position.y = t.size + 0.9 + beat * 1.2;
+        if (glow) { glow.scale.setScalar(1.15 - beat * 0.15); glow.material.opacity = 0.9 - beat * 0.5; }
+      }
       const d = t.at.distanceToSquared(this.mapAt);
       if (d < best) { best = d; near = t; }
-      t.group.visible = d < 200 ** 2;
-      p.copy(t.at).setY((stand?.position.y ?? COIN)).project(this.camera);
+      p.copy(t.at).setY(t.stand.position.y); t.group.visible = d < reach ** 2; p.project(this.camera);
       const x = p.z < 1 ? ((p.x + 1) / 2) * this.W - r.x : -9999, y = ((1 - p.y) / 2) * this.H - r.y;
-      const w = (this.H / Math.tan((this.camera.fov * Math.PI) / 360) / this.camera.position.distanceTo(t.at)) * COIN * k;
+      const w = (this.H / Math.tan((this.camera.fov * Math.PI) / 360) / this.camera.position.distanceTo(t.at)) * t.size;
       const { style } = t.pin.button;
       style.visibility = 'visible';
       style.width = style.height = `${w}px`; style.transform = `translate(${x - w / 2}px, ${y - w / 2}px)`;

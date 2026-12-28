@@ -37,7 +37,7 @@ Progress is also saved per browser and per address, so the hosted site and local
 
 ## 2D and 3D
 
-Every page and duel opens in 3D. **Settings > 3D graphics**, or the **3D** button in a duel, switches to the flat version at any time and is remembered. On the map, drag to move, pinch or use **+** and **-** to zoom, and pick a place at the bottom to jump there. On the other pages, drag the scene to turn it a little. The 3D code and models load only when they are needed. If a device cannot show 3D, the game continues in 2D.
+Every page and duel opens in 3D. **Settings > 3D graphics**, or the **3D** button in a duel, switches to the flat version at any time and is remembered. On the map, drag to move, scroll, pinch or use **+** and **-** to zoom, and pick a place at the bottom to jump there. On the other pages, drag the scene to turn it a little. The 3D code and models load only when they are needed. If a device cannot show 3D, the game continues in 2D.
 
 ## Controls
 
@@ -50,7 +50,7 @@ Keys: `1`-`7` select a card, `E` ends the turn, `Space` stops the battle ring, `
 | --- | --- |
 | `src/engine` | Rules, card effects and AI. No browser code, so both views share it. |
 | `src/meta` | Save game, rewards, decks, chests, forge |
-| `src/view` | Battle screen (2D board, text, hand and input), `board3d.ts` (3D duel), `stage3d.ts` (3D pages), `kit3d.ts` (shared 3D parts), card painting, layout, sound |
+| `src/view` | Battle screen (2D board, text, hand and input), `board3d.ts` (3D duel), `stage3d.ts` (3D pages), `map3d.ts` (pop-up campaign map), `kit3d.ts` (shared 3D parts), card painting, layout, sound |
 | `src/ui` | Menus and dialogs |
 | `tools` | Importers for card data and art, and for 3D models |
 
