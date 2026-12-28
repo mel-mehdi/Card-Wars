@@ -1,7 +1,8 @@
 import type { Card, CardDef, DeckDef, GameData, Land, LeaderDef, QuestDef, Stats } from '../engine/types';
 
 export interface SavedDeck { name: string; leader: string; lands: Land[]; cards: Record<string, number> }
-export interface Settings { sound: boolean; auto: boolean; relaxed: boolean }
+export interface Settings { sound: boolean; auto: boolean; relaxed: boolean; board3d: boolean }
+const SETTINGS: Settings = { sound: true, auto: false, relaxed: true, board3d: true };
 export interface Save {
   version: 1; coins: number; gems: number; leaders: Record<string, number>; cards: Record<string, number>;
   decks: SavedDeck[]; deck: number; stars: Record<string, number>; settings: Settings;
@@ -30,7 +31,8 @@ export class Profile {
   private load(): Save | null {
     try {
       const s = JSON.parse(this.store?.getItem(KEY) ?? 'null') as Save | null;
-      return s?.version === 1 && Array.isArray(s.decks) && s.decks.length ? s : null;
+      // Saves from older versions lack newer settings.
+      return s?.version === 1 && Array.isArray(s.decks) && s.decks.length ? { ...s, settings: { ...SETTINGS, ...s.settings } } : null;
     } catch { return null; }
   }
   private fresh(): Save {
@@ -38,7 +40,7 @@ export class Profile {
     return {
       version: 1, coins: d.params.New_Player_Coins ?? 0, gems: d.params.New_Player_Gems ?? 0, leaders: { [leader]: 0 },
       cards: { ...starter.cards }, decks: [{ name: 'Deck 1', leader, lands: starter.lands.slice(), cards: { ...starter.cards } }],
-      deck: 0, stars: {}, settings: { sound: true, auto: false, relaxed: true },
+      deck: 0, stars: {}, settings: { ...SETTINGS },
     };
   }
   persist(): void { try { this.store?.setItem(KEY, JSON.stringify(this.save)); } catch { /* storage full or blocked: keep playing */ } }

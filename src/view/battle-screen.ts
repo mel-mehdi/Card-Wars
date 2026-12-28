@@ -6,23 +6,28 @@ import { dialog, h, toast } from '../ui/dom';
 import { dpr, INK, label, LAND_NAME, makeCanvas, roundRect, TINT, type Assets } from './assets';
 import { CARD_RATIO, handRects, inside, layout, slots, type Layout, type Rect } from './layout';
 import { sfx } from './sound';
+import type { Board3D, Move } from './board3d';
 
 type G = CanvasRenderingContext2D;
 type Selection = { kind: 'hand'; uid: number } | { kind: 'lane'; side: Side; lane: number } | { kind: 'hero'; side: Side };
 interface Anim { start: number; length: number; draw(g: G, t: number): void }
-interface Motion { start: number; length: number; kind: 'lunge' | 'shake' | 'pop'; dir: number }
+interface Motion { start: number; length: number; kind: Move; dir: number }
 interface Ring { lane: number; attack: boolean; hit: number; crit: number; start: number; from: number; period: number; result: RingResult | null; angle: number; done: (r: RingResult) => void }
 
 const TAU = Math.PI * 2;
 const easeOut = (t: number) => 1 - (1 - t) ** 3;
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 
-/** Draws a duel on one canvas and turns taps into engine actions. Only repaints when something changed. */
+/**
+ * Runs a duel and turns taps into engine actions. In 2D everything is drawn on one canvas that only
+ * repaints when something changed. In 3D that canvas is a transparent layer for text, heroes and
+ * the hand, and Board3D draws the table behind it.
+ */
 export class BattleScreen {
   readonly root = h('div', { class: 'battle' });
   readonly battle: Battle;
   private canvas = h('canvas', { class: 'board' });
-  private g = this.canvas.getContext('2d', { alpha: false })!;
+  private g = this.canvas.getContext('2d')!;
   private panel = h('section', { class: 'panel', 'aria-label': 'Card details and actions' });
   private backdrop: HTMLCanvasElement | null = null;
   private L: Layout = layout(1, 1);
@@ -37,6 +42,9 @@ export class BattleScreen {
   /** true while the player may act */
   private open = false;
   private alive = true;
+  private board: Board3D | null = null;
+  private loading = false;
+  private sceneFrame = 0; private sceneTime = 0;
   private endTurn: (() => void) | null = null;
   private resizer = new ResizeObserver(() => this.resize());
   /** Painted frames, exposed so idle behaviour can be checked. */
@@ -54,7 +62,8 @@ export class BattleScreen {
   }
   destroy(): void {
     this.alive = false;
-    cancelAnimationFrame(this.frame);
+    cancelAnimationFrame(this.frame); cancelAnimationFrame(this.sceneFrame);
+    this.board?.destroy();
     this.resizer.disconnect();
     removeEventListener('keydown', this.key);
     this.root.remove();
@@ -64,6 +73,7 @@ export class BattleScreen {
   async start(): Promise<void> {
     const b = this.battle;
     this.resize();
+    if (this.profile.save.settings.board3d) await this.enter3d();
     await this.banner(b.active === 0 ? 'You go first!' : `${b.players[1].leader.name} goes first`);
     while (this.alive && b.winner === null) {
       if (b.active === 0) await this.playerTurn(); else await this.foeTurn();
@@ -74,11 +84,14 @@ export class BattleScreen {
       b.endTurn();
       this.show();
       if (out) await this.deckOut(next);
+      this.board?.focus(null);
       if (b.winner === null) await this.banner(b.active === 0 ? 'Your turn' : `${b.players[1].leader.name}'s turn`);
     }
     if (!this.alive) return;
     this.refresh();
     sfx(b.winner === 0 ? 'win' : 'lose');
+    this.board?.focus(null);
+    this.board?.mood(b.winner === 0 ? 'defeated' : 'happy');
     await this.sleep(900);
     if (this.alive) this.onEnd(b.winner === 0, b);
   }
@@ -100,6 +113,7 @@ export class BattleScreen {
       else if (a.type === 'leader') toast(`${b.players[1].leader.name}: ${b.players[1].leader.desc}`);
       else if (card!.type === 'spell') toast(`${card!.name}: ${card!.desc}`);
       b.perform(a);
+      if (a.type === 'play') this.board?.mood('play');
       this.show();
       await this.sleep(card?.type === 'spell' ? 1500 : a.type === 'play' ? 700 : 1300);
     }
@@ -114,10 +128,11 @@ export class BattleScreen {
       const target = b.opposite(c), needsRing = !c.cantAttack && (side === 0 || !!target);
       let result: RingResult = side === 0 ? 'hit' : 'miss';
       if (needsRing && !this.profile.save.settings.auto) result = await this.spin(c, side === 0, !target);
+      else this.board?.focus(null);
       if (!this.alive) return;
-      if (!c.cantAttack) this.motions.set(`${side}${c.lane}`, { start: performance.now(), length: 380, kind: 'lunge', dir: side === 0 ? -1 : 1 });
+      if (!c.cantAttack) this.animate(side, c.lane, 'lunge', 380, side === 0 ? -1 : 1);
       sfx(side === 0 ? result : result === 'miss' ? 'hit' : 'block');
-      if (side === 0 && result === 'miss') this.float('Miss!', this.tileCentre(1, c.lane), '#d8d3e6');
+      if (side === 0 && result === 'miss') this.float('Miss!', () => this.tileCentre(1, c.lane), '#d8d3e6');
       this.invalidate();
       await this.sleep(150);
       b.strike(c, result);
@@ -149,6 +164,7 @@ export class BattleScreen {
     const period = (base[4] + Math.random() * (base[5] - base[4])) * this.quest.spin * slow * 1000;
     return new Promise((done) => {
       this.ring = { lane: c.lane, attack, hit, crit, start: Math.random() * (1 - hit - crit), from: performance.now(), period, result: null, angle: 0, done };
+      this.board?.focus(c.lane, c.lane < 2);
       this.refresh();
     });
   }
@@ -186,7 +202,7 @@ export class BattleScreen {
     const d = this.drag, [x, y] = this.point(e);
     this.drag = null;
     if (d?.moved) {
-      const hit = this.tileAt(x, y);
+      const hit = this.tileAt(x, y, true);
       if (d.card.def.type === 'spell' ? y < this.L.hand.y : hit?.side === 0) this.play(d.card, hit?.lane ?? 0);
       this.invalidate();
       return;
@@ -205,7 +221,8 @@ export class BattleScreen {
     if (n >= 1 && n <= hand.length) this.select({ kind: 'hand', uid: hand[n - 1].uid });
     if (e.key.toLowerCase() === 'e') this.endTurn?.();
   };
-  private tileAt(x: number, y: number): { side: Side; lane: number } | null {
+  private tileAt(x: number, y: number, ground = false): { side: Side; lane: number } | null {
+    if (this.board) return this.board.pick(x, y, ground);
     for (const side of [0, 1] as Side[]) { const lane = this.L.tiles[side].findIndex((r) => inside(r, x, y)); if (lane >= 0) return { side, lane }; }
     return null;
   }
@@ -277,6 +294,8 @@ export class BattleScreen {
       kids.push(h('div', { class: 'info' }, h('div', { class: 'copy' }, h('h3', {}, r.attack ? 'Attack!' : 'Defend!'),
         h('p', {}, r.attack ? 'Stop the sword on green to hit, or on gold for a critical hit.' : 'Stop the shield on blue to block, or on gold to strike back.'))));
       actions.push(h('button', { class: 'btn gold big', onpointerdown: (e: Event) => { e.preventDefault(); this.stopRing(); }, onclick: () => this.stopRing() }, 'Stop!'));
+    } else if (this.loading) {
+      kids.push(h('div', { class: 'info' }, h('div', { class: 'copy' }, h('h3', {}, 'Setting the table'), h('p', {}, 'Loading the 3D board.'))));
     } else if (this.targeting) {
       kids.push(h('div', { class: 'info' }, h('div', { class: 'copy' }, h('h3', {}, 'Choose a target'), h('p', {}, 'Tap one of the highlighted lanes.'))));
       actions.push(h('button', { class: 'btn grey', onclick: () => this.cancel() }, 'Cancel'));
@@ -311,6 +330,7 @@ export class BattleScreen {
     const { settings } = this.profile.save;
     if (this.ready && !this.targeting) actions.push(h('button', { class: 'btn green', title: 'Shortcut: E', onclick: () => this.endTurn?.() }, b.turn > 1 && b.creatures(0).length ? 'Battle!' : 'End turn'));
     const tools = h('div', { class: 'tools' },
+      h('button', { class: 'mini', 'aria-pressed': String(!!this.board || this.loading), title: this.board ? 'Switch to the flat board' : 'Switch to the 3D board', disabled: this.loading, onclick: () => void this.toggle3d() }, '3D'),
       h('button', { class: 'mini', 'aria-pressed': String(settings.auto), title: 'Skip the battle ring: you always hit and never block', onclick: () => { settings.auto = !settings.auto; this.profile.persist(); this.refresh(); } }, `Auto battle: ${settings.auto ? 'on' : 'off'}`),
       h('button', { class: 'mini', onclick: () => void this.leave() }, 'Give up'));
     this.panel.replaceChildren(h('div', { class: 'scroll' }, ...kids.filter((k): k is Node => !!k)), h('div', { class: 'actions' }, ...actions), tools);
@@ -323,10 +343,12 @@ export class BattleScreen {
 
   // ---- animation ----
   private sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }
-  private tileCentre(side: Side, lane: number): [number, number] { const c = slots(this.L.tiles[side][lane], side).creature; return [c.x + c.w / 2, c.y + c.h / 2]; }
+  private tileCentre(side: Side, lane: number): [number, number] { if (this.board) return this.board.centre(side, lane); const c = slots(this.L.tiles[side][lane], side).creature; return [c.x + c.w / 2, c.y + c.h / 2]; }
   private heroCentre(side: Side): [number, number] { const r = this.L.heroes[side]; return this.L.portrait ? [r.x + r.w * 0.45, r.y + r.h / 2] : [r.x + r.w / 2, r.y + r.h * 0.4]; }
-  private float(text: string, [x, y]: [number, number], color: string, delay = 0, size = 30): void {
+  /** Rising text. The position is read every frame because the 3D camera can move under it. */
+  private float(text: string, at: () => [number, number], color: string, delay = 0, size = 30): void {
     this.anims.push({ start: performance.now() + delay, length: 950, draw: (g, t) => {
+      const [x, y] = at();
       g.globalAlpha = t > 0.7 ? (1 - t) / 0.3 : 1;
       label(g, text, x, y - easeOut(t) * (calm.matches ? 0 : 38), size * (calm.matches ? 1 : 1 + Math.max(0, 0.25 - t) * 1.6), color);
       g.globalAlpha = 1;
@@ -347,26 +369,31 @@ export class BattleScreen {
   }
   /** Turns engine events into animations. */
   private show(): void {
-    const b = this.battle, now = performance.now(), sounds = new Set<string>(), stack = new Map<string, number>();
+    const b = this.battle, sounds = new Set<string>(), stack = new Map<string, number>();
     for (const e of b.events.splice(0) as GameEvent[]) {
       const key = 'lane' in e ? `${e.side}${e.lane}` : `h${e.side}`, delay = (stack.get(key) ?? 0) * 230;
-      const text = (s: string, color: string, size?: number) => { stack.set(key, (stack.get(key) ?? 0) + 1); this.float(s, 'lane' in e ? this.tileCentre(e.side, e.lane) : this.heroCentre(e.side), color, delay, size); };
+      const text = (s: string, color: string, size?: number) => { stack.set(key, (stack.get(key) ?? 0) + 1); this.float(s, () => ('lane' in e ? this.tileCentre(e.side, e.lane) : this.heroCentre(e.side)), color, delay, size); };
       switch (e.t) {
-        case 'damage': text(`-${e.n}`, '#ff6b5e', 36); this.motions.set(key, { start: now, length: 320, kind: 'shake', dir: 1 }); break;
+        case 'damage': text(`-${e.n}`, '#ff6b5e', 36); this.animate(e.side, e.lane, 'shake', 320); break;
         case 'heal': text(`+${e.n}`, '#8df07f'); break;
-        case 'hero': text(e.n > 0 ? `-${e.n}` : `+${-e.n}`, e.n > 0 ? '#ff6b5e' : '#8df07f', 40); if (e.n > 0) sounds.add('hit'); break;
+        case 'hero': text(e.n > 0 ? `-${e.n}` : `+${-e.n}`, e.n > 0 ? '#ff6b5e' : '#8df07f', 40); if (e.n > 0) { sounds.add('hit'); this.board?.mood(e.side === 1 ? 'sad' : 'happy'); } break;
         case 'buff': case 'debuff': text(`${e.n! > 0 ? '+' : ''}${e.n} ${e.text}`, e.t === 'buff' ? '#ffe34d' : '#d9a5ff', 22); break;
         case 'block': text(e.text!, '#9fdcff', 24); break;
-        case 'floop': text('Floop!', '#ffe34d'); this.motions.set(key, { start: now, length: 420, kind: 'pop', dir: 1 }); sounds.add('floop'); break;
-        case 'summon': this.motions.set(key, { start: now, length: 300, kind: 'pop', dir: 1 }); sounds.add('card'); break;
+        case 'floop': text('Floop!', '#ffe34d'); this.animate(e.side, e.lane, 'pop', 420); sounds.add('floop'); break;
+        case 'summon': if (!this.board) this.animate(e.side, e.lane, 'pop', 300); sounds.add('card'); break;
         case 'mp': text(`${e.n > 0 ? '+' : ''}${e.n} magic`, '#d9a5ff', 24); break;
         case 'leader': text(b.players[e.side].leader.name + '!', '#ffe34d'); sounds.add('spell'); break;
         case 'spell': this.reveal(e.card); sounds.add('spell'); break;
-        case 'death': if (e.card) { this.ghost(e.card, e.side, e.lane); if (e.card.type === 'creature') sounds.add('death'); } break;
+        case 'death': if (e.card) { if (!this.board) this.ghost(e.card, e.side, e.lane); if (e.card.type === 'creature') sounds.add('death'); } break;
       }
     }
     sounds.forEach((s) => sfx(s));
+    this.board?.sync();
     this.refresh();
+  }
+  private animate(side: Side, lane: number, kind: Move, length: number, dir = 1): void {
+    if (this.board) this.board.move(side, lane, kind);
+    else this.motions.set(`${side}${lane}`, { start: performance.now(), length, kind, dir });
   }
   private ghost(card: CardDef, side: Side, lane: number): void {
     const s = slots(this.L.tiles[side][lane], side);
@@ -399,10 +426,64 @@ export class BattleScreen {
     this.panel.style.cssText = `left:${p.x}px;top:${p.y}px;width:${p.w}px;height:${p.h}px`;
     this.panel.classList.toggle('wide', this.L.portrait);
     this.backdrop = null;
+    this.fitBoard();
     this.refresh();
     this.paint(performance.now()); // avoid a blank frame after the canvas was cleared
   }
-  invalidate(): void { if (!this.frame && this.alive) this.frame = requestAnimationFrame((t) => { this.frame = 0; this.paint(t); }); }
+  // ---- 3D board ----
+  private async enter3d(): Promise<void> {
+    if (this.board || this.loading) return;
+    this.loading = true; this.refresh();
+    let board: Board3D | null = null;
+    try {
+      const { Board3D } = await import('./board3d');
+      board = new Board3D(this.art, this.battle, this.quest);
+      await board.load();
+      if (!this.alive || !this.profile.save.settings.board3d) { board.destroy(); return; }
+      this.board = board;
+      board.onLost = () => { this.leave3d(); toast('The 3D board stopped working, so the duel continues in 2D.'); };
+      this.motions.clear();
+      this.root.prepend(board.canvas);
+      this.canvas.classList.add('over');
+      this.fitBoard();
+      board.sync(true);
+      this.tick(performance.now());
+    } catch (e) {
+      console.warn('3D board unavailable', e);
+      board?.destroy(); this.board = null;
+      if (this.alive) toast('This device could not show the 3D board, so the duel continues in 2D.');
+    } finally { this.loading = false; this.refresh(); }
+  }
+  private leave3d(): void {
+    cancelAnimationFrame(this.sceneFrame);
+    this.board?.destroy(); this.board = null;
+    this.canvas.classList.remove('over');
+    this.refresh();
+  }
+  private async toggle3d(): Promise<void> {
+    const { settings } = this.profile.save;
+    settings.board3d = !this.board; this.profile.persist();
+    if (!settings.board3d) { this.leave3d(); return; }
+    await this.enter3d();
+    if (this.ring) this.board?.focus(this.ring.lane, this.ring.lane < 2);
+  }
+  /** The part of the screen the table should fill: everything the heroes, hand and panel leave free. */
+  private fitBoard(): void {
+    const a = this.L.tiles[1][0], z = this.L.tiles[0][3], top = (z.y + z.h) * (this.L.portrait ? 0.2 : 0.33);
+    this.board?.resize(this.W, this.H, { x: a.x, y: a.y + top, w: z.x + z.w - a.x, h: z.y + z.h - a.y - top }, this.L.portrait);
+  }
+  /** Idle animation runs at 30 frames per second; movement uses every frame. */
+  private tick = (now: number): void => {
+    if (!this.alive || !this.board) return;
+    this.sceneFrame = calm.matches && !this.board.busy ? 0 : requestAnimationFrame(this.tick);
+    if (!this.board.busy && !this.ring && now - this.sceneTime < 31 && this.sceneFrame) return;
+    this.sceneTime = now;
+    if (this.board.render(now)) this.invalidate();
+  };
+  invalidate(): void {
+    if (this.board && !this.sceneFrame) this.sceneFrame = requestAnimationFrame(this.tick);
+    if (!this.frame && this.alive) this.frame = requestAnimationFrame((t) => { this.frame = 0; this.paint(t); });
+  }
 
   /** Table and landscapes never change during a duel, so they are painted once per size. */
   private makeBackdrop(): HTMLCanvasElement {
@@ -429,11 +510,11 @@ export class BattleScreen {
     if (!this.alive) return;
     this.frames++;
     const g = this.g, k = dpr();
-    this.backdrop ??= this.makeBackdrop();
     g.setTransform(1, 0, 0, 1, 0, 0);
-    g.drawImage(this.backdrop, 0, 0);
+    if (this.board) g.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    else { this.backdrop ??= this.makeBackdrop(); g.drawImage(this.backdrop, 0, 0); }
     g.setTransform(k, 0, 0, k, 0, 0);
-    for (const side of [1, 0] as Side[]) { this.L.tiles[side].forEach((_, i) => this.drawLane(g, side, i, now)); this.drawHero(g, side); }
+    for (const side of [1, 0] as Side[]) { this.L.tiles[side].forEach((_, i) => (this.board ? this.drawLabel(g, side, i) : this.drawLane(g, side, i, now))); this.drawHero(g, side); }
     this.drawHighlights(g);
     this.drawHand(g);
     if (this.ring) this.drawRing(g, now);
@@ -475,11 +556,27 @@ export class BattleScreen {
     g.drawImage(this.art.card(c.def, r.w, true), 0, 0, r.w, r.h);
     if (c.flooped) { g.fillStyle = 'rgba(70,30,110,.45)'; roundRect(g, 2, 2, r.w - 4, r.h * 0.64, 7); g.fill(); }
     g.scale(r.w / 338, r.w / 338);
-    const atk = b.atk(c), hp = b.health(c);
-    this.art.stats(g, atk, hp, atk > c.def.atk! ? '#a8ff8c' : atk < c.def.atk! ? '#ff9c8f' : '#fff', c.damage > 0 ? '#ff9c8f' : b.def(c) > c.def.def! ? '#a8ff8c' : '#fff');
-    const tag = c.cantAttack ? "Can't attack" : c.helpless ? 'Helpless' : c.floopBlocked ? 'Floop blocked' : c.flooped ? 'Flooped' : '';
-    if (tag) label(g, tag, 169, 196, 44, '#fff', 'center', undefined, 300);
+    this.drawStats(g, c);
     g.restore();
+  }
+
+  /** 3D only: live numbers on the ground in front of each creature. */
+  private drawLabel(g: G, side: Side, i: number): void {
+    const lane = this.battle.players[side].lanes[i], c = lane.creature, at = this.board!.label(side, i);
+    if (lane.disabled) label(g, 'Blocked', at.x, at.y, Math.min(24, at.w * 0.3), '#ff9c8f');
+    if (!c || (this.ring && this.ring.lane !== i)) return;
+    const w = Math.max(72, Math.min(150, at.w)), k = w / 338;
+    g.save();
+    g.translate(at.x - w / 2, at.y - 434 * k); g.scale(k, k);
+    g.fillStyle = 'rgba(26,20,32,.72)'; roundRect(g, 4, 388, 330, 92, 40); g.fill();
+    this.drawStats(g, c);
+    g.restore();
+  }
+  private drawStats(g: G, c: Creature): void {
+    const b = this.battle, atk = b.atk(c);
+    this.art.stats(g, atk, b.health(c), atk > c.def.atk! ? '#a8ff8c' : atk < c.def.atk! ? '#ff9c8f' : '#fff', c.damage > 0 ? '#ff9c8f' : b.def(c) > c.def.def! ? '#a8ff8c' : '#fff');
+    const tag = c.cantAttack ? "Can't attack" : c.helpless ? 'Helpless' : c.floopBlocked ? 'Floop blocked' : c.flooped ? 'Flooped' : '';
+    if (tag) label(g, tag, 169, this.board ? 356 : 196, 44, '#fff', 'center', undefined, 300);
   }
 
   private drawHero(g: G, side: Side): void {
@@ -503,9 +600,10 @@ export class BattleScreen {
       portrait(r.x + 6, r.y + 5, s);
       label(g, l.name, r.x + s + 16, r.y + r.h * 0.28, Math.min(17, r.h * 0.3), '#fff', 'left', undefined, r.w * 0.34);
       bar(r.x + s + 14, r.y + r.h * 0.5, r.w * 0.36, r.h * 0.38);
-      magic(r.x + r.w - s * 1.8, r.y + 5, s);
-      label(g, `Deck ${p.deck.length}`, r.x + r.w - s * 2, r.y + r.h * 0.32, Math.min(13, r.h * 0.23), '#f3e3b5', 'right');
-      label(g, `Hand ${p.hand.length}`, r.x + r.w - s * 2, r.y + r.h * 0.7, Math.min(13, r.h * 0.23), '#f3e3b5', 'right');
+      const room = p.mp > 9 ? 2.3 : 1.8; // two digits need more space
+      magic(r.x + r.w - s * room, r.y + 5, s);
+      label(g, `Deck ${p.deck.length}`, r.x + r.w - s * (room + 0.2), r.y + r.h * 0.32, Math.min(13, r.h * 0.23), '#f3e3b5', 'right');
+      label(g, `Hand ${p.hand.length}`, r.x + r.w - s * (room + 0.2), r.y + r.h * 0.7, Math.min(13, r.h * 0.23), '#f3e3b5', 'right');
       return;
     }
     const s = Math.min(r.w * 0.72, r.h * 0.46), x = r.x + (r.w - s) / 2, y = r.y + r.h * 0.05, fs = Math.min(18, r.h * 0.085);
@@ -519,11 +617,11 @@ export class BattleScreen {
 
   private drawHighlights(g: G): void {
     const glow = (t: Rect, color: string) => { roundRect(g, t.x + 1, t.y + 1, t.w - 2, t.h - 2, 13); g.lineWidth = 6; g.strokeStyle = color; g.stroke(); g.lineWidth = 2; g.strokeStyle = '#fff'; g.stroke(); };
-    if (this.targeting) { for (const o of this.targeting.options) if (o.kind === 'lane') glow(this.L.tiles[o.side][o.lane], '#ff5e9c'); return; }
-    const s = this.selection;
-    if (s?.kind === 'lane') glow(this.L.tiles[s.side][s.lane], '#6ccdf0');
-    const card = s?.kind === 'hand' ? this.card(s.uid) : undefined;
-    if (card && this.ready) for (const lane of this.battle.playableLanes(0, card)) if (lane >= 0) glow(this.L.tiles[0][lane], '#ffe34d');
+    const tiles: { side: Side; lane: number; color: string }[] = [], s = this.selection, card = s?.kind === 'hand' ? this.card(s.uid) : undefined;
+    if (this.targeting) { for (const o of this.targeting.options) if (o.kind === 'lane') tiles.push({ side: o.side, lane: o.lane, color: '#ff5e9c' }); }
+    else if (s?.kind === 'lane') tiles.push({ side: s.side, lane: s.lane, color: '#6ccdf0' });
+    else if (card && this.ready) for (const lane of this.battle.playableLanes(0, card)) if (lane >= 0) tiles.push({ side: 0, lane, color: '#ffe34d' });
+    if (this.board) this.board.highlight(tiles); else for (const t of tiles) glow(this.L.tiles[t.side][t.lane], t.color);
   }
 
   private drawHand(g: G): void {
@@ -545,10 +643,10 @@ export class BattleScreen {
 
   private drawRing(g: G, now: number): void {
     const r = this.ring!, L = this.L, a = L.tiles[1][0], z = L.tiles[0][3], bw = z.x + z.w - a.x, bh = z.y + z.h - a.y;
-    g.fillStyle = 'rgba(20,14,28,.66)'; g.fillRect(0, 0, this.W, this.H);
+    if (!this.board) { g.fillStyle = 'rgba(20,14,28,.66)'; g.fillRect(0, 0, this.W, this.H); }
     // Bring the fighting lane back to full brightness.
     const k = dpr();
-    for (const side of [1, 0] as Side[]) {
+    if (!this.board) for (const side of [1, 0] as Side[]) {
       const t = L.tiles[side][r.lane];
       g.drawImage(this.backdrop!, t.x * k, t.y * k, t.w * k, t.h * k, t.x, t.y, t.w, t.h);
       this.drawLane(g, side, r.lane, now);

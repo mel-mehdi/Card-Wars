@@ -105,12 +105,13 @@ option { background: #fffaf0; color: var(--ink); }
 
 /* duel */
 .battle { position: relative; height: 100%; overflow: hidden; } .board { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; display: block; }
+.board.over { background: none; }
 .panel { position: absolute; display: flex; flex-direction: column; gap: 8px; padding: 10px; background: var(--paper); border-left: 4px solid var(--ink); }
 .panel.wide { border-left: 0; border-top: 4px solid var(--ink); padding: 8px 10px; gap: 6px; }
 .scroll { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; } .info { display: grid; gap: 8px; } .info .card-art { justify-self: center; }
 .copy { display: grid; gap: 3px; } .wide .copy p { font-size: .88rem; line-height: 1.3; } .wide .note { padding: 3px 8px; }
 .actions { display: grid; gap: 6px; } .wide .actions { grid-auto-flow: column; grid-auto-columns: 1fr; } .big { min-height: 60px; font-size: 1.3rem; } .wide .big { min-height: 48px; }
-.tools { display: flex; gap: 6px; flex-wrap: wrap; } .tools .mini { flex: 1; white-space: nowrap; } .wide .tools { position: absolute; top: 6px; right: 8px; } .wide .copy h3 { padding-right: 190px; } .wide .tools .mini { padding: 2px 8px; min-height: 28px; font-size: .76rem; }
+.tools { display: flex; gap: 6px; flex-wrap: wrap; } .tools .mini { flex: 1; white-space: nowrap; } .wide .tools { position: absolute; top: 6px; right: 8px; } .wide .copy h3 { padding-right: 232px; } .wide .tools .mini { padding: 2px 8px; min-height: 28px; font-size: .76rem; }
 @media (max-height: 480px) { .panel:not(.wide) { padding: 6px; gap: 5px; font-size: .84rem; } .panel:not(.wide) .btn { min-height: 36px; padding: 4px 8px; } .panel:not(.wide) .mini { min-height: 28px; padding: 2px 6px; font-size: .74rem; } }
 @media (max-width: 560px) { .collection-head h2 { flex: 1 0 100%; } .collection-head .field { flex: 1 1 0; } nav { width: 100%; justify-content: space-between; } .tab { padding: 8px 9px; font-size: .92rem; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

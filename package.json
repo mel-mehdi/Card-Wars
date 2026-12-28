@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "import": "python tools/import_assets.py",
+    "import:models": "python tools/import_models.py",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
@@ -13,8 +14,12 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "@types/three": "^0.188.0",
     "typescript": "^7.1.2",
     "vite": "^8.4.6",
     "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "three": "0.188.0"
   }
 }

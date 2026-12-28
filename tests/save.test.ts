@@ -49,5 +49,12 @@ describe('profile', () => {
     expect(p.forge(r)).toBe(true);
     expect(p.save.cards[r.card]).toBeGreaterThan(0);
   });
+  it('gives a save from before the 3D board the new setting and keeps the rest', () => {
+    const store = memory(), p = new Profile(data, store);
+    p.save.coins = 67; p.save.settings = { sound: false, auto: true, relaxed: false } as typeof p.save.settings; p.persist();
+    const again = new Profile(data, store).save;
+    expect(again.coins).toBe(67);
+    expect(again.settings).toEqual({ sound: false, auto: true, relaxed: false, board3d: true });
+  });
   it('refuses a corrupt save', () => { expect(new Profile(data, { getItem: () => '{oops', setItem() {} }).save.version).toBe(1); });
 });
