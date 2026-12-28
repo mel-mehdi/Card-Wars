@@ -26,7 +26,7 @@ export class Menus {
     this.tab = tab; this.awake = true;
     const s = this.profile.save;
     const purse = (icon: string, n: number, name: string) => h('span', { class: 'purse', title: name }, this.art.spriteEl(icon, 24), h('b', {}, n.toLocaleString()), h('span', { class: 'sr' }, name));
-    const main = h('main', { class: solid ? `solid ${tab}` : undefined }, ...(solid ? this.solidPage(tab) : this[tab]()));
+    const main = h('main', { class: solid ? `solid at-${tab}` : undefined }, ...(solid ? this.solidPage(tab) : this[tab]()));
     this.root.classList.toggle('deep', solid);
     this.root.replaceChildren(
       ...(solid && this.stage ? [this.stage.canvas] : []),
@@ -73,7 +73,7 @@ export class Menus {
     }
     if (this.tab === 'forge') {
       const r = p.data.recipes.find((x) => x.card === this.featured && p.recipeOpen(x));
-      return { page: 'forge', card: r ? card(r.card) ?? null : null, parts: r ? r.parts.flatMap(([id]) => card(id) ?? []) : [] };
+      return { page: 'forge', card: r ? card(r.card) ?? null : null, parts: r ? r.parts.flatMap(([id, n]) => (n && card(id)) || []) : [] };
     }
     return this.tab === 'shop' ? { page: 'shop' } : { page: 'settings', leader: p.deck.leader };
   }
@@ -228,7 +228,7 @@ export class Menus {
     if (!open.some((r) => r.card === this.featured)) this.featured = open[0]?.card ?? '';
     return [h('p', {}, `Combine spare cards into new ones. ${locked ? `${locked} more recipes unlock as you win duels.` : ''}`),
       h('div', { class: 'recipes' }, ...open.map((r) => { const c = p.cardById.get(r.card)!; return h('article', { class: 'recipe', onpointerenter: () => feature(r.card), onfocusin: () => feature(r.card), onclick: () => feature(r.card) }, h('button', { class: 'card-btn', onclick: () => void this.inspect(c) }, this.art.cardEl(c, 96)), h('div', {}, h('h3', {}, c.name),
-        h('ul', {}, ...r.parts.map(([id, n]) => { const have = Math.max(0, p.spare(id)); return h('li', { class: have >= n ? 'met' : 'unmet' }, `${p.cardById.get(id)?.name ?? id}: ${have} of ${n}`); })),
+        h('ul', {}, ...r.parts.filter(([, n]) => n).map(([id, n]) => { const have = Math.max(0, p.spare(id)); return h('li', { class: have >= n ? 'met' : 'unmet' }, `${p.cardById.get(id)?.name ?? id}: ${have} of ${n}`); })),
         h('button', { class: 'btn gold', disabled: !p.canForge(r), onclick: () => { if (p.forge(r)) { sfx('win'); toast(`Forged ${c.name}`); this.render(); this.stage?.forged(); } } }, `Forge for ${r.cost} coins`))); }))];
   }
 

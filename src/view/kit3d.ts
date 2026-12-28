@@ -204,8 +204,8 @@ export function applyPose(cam: PerspectiveCamera, p: Pose, W: number, H: number)
   cam.setViewOffset(W, H, -p.shift.x, -p.shift.y, W, H);
   cam.updateMatrixWorld();
 }
-/** Finds the closest camera along a direction that shows all points inside a part of the screen. */
-export function fitPose(cam: PerspectiveCamera, points: Vector3[], dir: Vector3, r: Rect, W: number, H: number, nearest = 26): Pose {
+/** Finds the closest camera along a direction that shows all points inside a part of the screen. `low` moves the picture down when there is spare height (1 = to the bottom). */
+export function fitPose(cam: PerspectiveCamera, points: Vector3[], dir: Vector3, r: Rect, W: number, H: number, low = 0): Pose {
   dir.normalize();
   const at = new Box3().setFromPoints(points).getCenter(new Vector3()), eye = new Vector3(), p = new Vector3();
   cam.clearViewOffset(); cam.aspect = W / H; cam.updateProjectionMatrix();
@@ -215,9 +215,9 @@ export function fitPose(cam: PerspectiveCamera, points: Vector3[], dir: Vector3,
     for (const q of points) { p.copy(q).project(cam); const x = ((p.x + 1) / 2) * W, y = ((1 - p.y) / 2) * H; b[0] = Math.min(b[0], x); b[1] = Math.min(b[1], y); b[2] = Math.max(b[2], x); b[3] = Math.max(b[3], y); }
     return b;
   };
-  let near = nearest, far = 900;
+  let near = 26, far = 900;
   for (let i = 0; i < 24; i++) { const mid = (near + far) / 2, b = measure(mid); if (b[2] - b[0] > r.w * 0.97 || b[3] - b[1] > r.h * 0.97) near = mid; else far = mid; }
   const b = measure(far);
-  return { eye, at, shift: new Vector2(r.x + r.w / 2 - (b[0] + b[2]) / 2, r.y + r.h / 2 - (b[1] + b[3]) / 2) };
+  return { eye, at, shift: new Vector2(r.x + r.w / 2 - (b[0] + b[2]) / 2, r.y + r.h / 2 - (b[1] + b[3]) / 2 + ((r.h - b[3] + b[1]) / 2) * low) };
 }
 export const mixPose = (a: Pose, b: Pose, k: number): Pose => ({ eye: a.eye.clone().lerp(b.eye, k), at: a.at.clone().lerp(b.at, k), shift: a.shift.clone().lerp(b.shift, k) });

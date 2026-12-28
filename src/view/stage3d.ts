@@ -1,5 +1,5 @@
 import {
-  AnimationMixer, CircleGeometry, Color, CylinderGeometry, Group, LoopOnce, Mesh, MeshBasicMaterial, PerspectiveCamera, Plane, PlaneGeometry, Raycaster, Scene, Vector2, Vector3, WebGLRenderer,
+  AnimationMixer, CircleGeometry, Color, CylinderGeometry, Group, LoopOnce, Matrix4, Mesh, MeshBasicMaterial, PerspectiveCamera, Plane, PlaneGeometry, Quaternion, Raycaster, Scene, Vector2, Vector3, WebGLRenderer,
   type AnimationClip, type Object3D,
 } from 'three';
 import type { CardDef, Land } from '../engine/types';
@@ -15,7 +15,7 @@ export type View =
   | { page: 'settings'; leader: string };
 type Page = View['page'];
 interface Token { pin: Pin; group: Group; coin: Group; look: string; at: Vector3 }
-interface Diorama { scene: Scene; mixers: AnimationMixer[]; points: Vector3[]; dir: Vector3; ready: Promise<void> }
+interface Diorama { scene: Scene; mixers: AnimationMixer[]; points: Vector3[]; dir: Vector3; low: number; leader?: string; ready: Promise<void> }
 interface Chest { object: Object3D; mixer: AnimationMixer; clips: AnimationClip[] }
 export type ChestKind = 'Normal' | 'Premium';
 
@@ -23,6 +23,8 @@ const v = (x: number, y: number, z: number): Vector3 => new Vector3(x, y, z);
 /** Table top without the game board on it. */
 const TABLE = -3.4;
 const MAP_DIR = v(0, 0.92, -0.72).normalize(), COIN = 3.3;
+/** The map camera never turns, so coins can face it once and for all. */
+const FACING = new Quaternion().setFromRotationMatrix(new Matrix4().lookAt(MAP_DIR, v(0, 0, 0), v(0, 1, 0)));
 /** Creatures that live along the road, by campaign place. */
 const LOCALS: Record<string, string[]> = {
   TreeFort: ['nicetree', 'lovebird', 'axey'], Picnic: ['cow', 'pig', 'farmertom'], Candy: ['snownice', 'sugarimp', 'wallofchocolate'], BeachParty: ['sandcastle', 'sandshark', 'peachdjini'],
@@ -52,7 +54,7 @@ export class Stage3D {
   // Map
   private tokens = new Map<number, Token>(); private mapAt = v(0, 0, 0); private zoom = 74; private place = ''; private livened = new Set<string>();
   // Deck and forge
-  private lands = new Map<number, { land: string; object: Object3D | null }>(); private cast = new Map<string, { id: string; group: Group; mixer: AnimationMixer | null }>(); private leader = ''; private seated: Object3D | null = null;
+  private lands = new Map<number, { land: string; object: Object3D | null }>(); private cast = new Map<string, { id: string; group: Group; mixer: AnimationMixer | null }>(); private leader = ''; private seated: { object: Object3D; mixer: AnimationMixer } | null = null;
   private chests: Partial<Record<ChestKind, Chest>> = {};
 
   constructor(private art: Assets) {
@@ -71,11 +73,13 @@ export class Stage3D {
     this.page = view.page;
     if (slot !== this.slot) { this.slot = slot; this.listen(slot); }
     let set = this.sets.get(view.page);
+    if (set && view.page === 'settings' && set.leader !== view.leader) { dispose(set.scene); this.sets.delete('settings'); set = undefined; }
     if (!set) {
       const scene = new Scene();
       scene.background = new Color('#33223d');
-      set = { scene, mixers: [], points: [], dir: v(1, 0.4, 0), ready: Promise.resolve() };
+      set = { scene, mixers: [], points: [], dir: v(1, 0.4, 0), low: 0.35, ready: Promise.resolve() };
       this.sets.set(view.page, set);
+      if (view.page === 'settings') set.leader = view.leader;
       set.ready = this.build(view, set);
     }
     if (changed) { this.turn = 0; this.resize(true); }
@@ -95,25 +99,26 @@ export class Stage3D {
     if (view.page === 'deck') {
       await this.lib.place(scene, 'a_board', (o) => { o.rotation.y = Math.PI; });
       set.points = [v(3, GROUND, 21), v(3, GROUND, -21), v(-23, GROUND, 21), v(-23, GROUND, -21), v(-60, 17, 0)];
-      set.dir = v(1, 0.36, 0);
+      set.dir = v(1, 0.36, 0); set.low = 0.9;
     }
     if (view.page === 'shop') {
-      set.points = [v(4, TABLE - 1, 21), v(4, TABLE - 1, -21), v(-6, 15, 21), v(-6, 15, -21)];
+      set.points = [v(12, TABLE - 1, 21), v(12, TABLE - 1, -21), v(-6, 16, 21), v(-6, 16, -21)];
       set.dir = v(1, 0.34, 0);
       await Promise.all([this.chest('Normal', 'p_chest', 11, set), this.chest('Premium', 'p_gemchest', -11, set), this.prop('p_gems', v(-14, TABLE, 0), 8, set)]);
     }
     if (view.page === 'forge') {
-      set.points = [v(8, TABLE - 1, 17), v(8, TABLE - 1, -17), v(-6, 15, 17), v(-6, 15, -17)];
+      set.points = [v(14, TABLE - 1, 17), v(14, TABLE - 1, -17), v(-10, 21, 12), v(-10, 21, -12)];
       set.dir = v(1, 0.42, 0);
-      await this.prop('p_forge', v(6, TABLE, 0), 26, set);
+      await this.prop('p_forge', v(6, TABLE, 0), 19, set);
     }
     if (view.page === 'settings') {
-      set.points = [v(62, -26, 0), v(-62, -26, 0), v(62, 22, 0), v(-62, 22, 0)];
+      set.points = [v(86, -26, 0), v(-86, -26, 0), v(86, 24, 0), v(-86, 24, 0)];
       set.dir = v(0, 0.3, -1);
-      const foe = view.leader === 'Leader_Jake' ? 'Leader_Finn' : 'Leader_Jake';
+      const foe = view.leader === 'Leader_JakeGhost' ? 'Leader_Finn' : 'Leader_SuperJake';
       const people = await Promise.all([seatLeader(this.lib, scene, view.leader, room[2], true), seatLeader(this.lib, scene, foe, room[2])]);
       people.forEach((p) => p && this.idle(p.object, p.model.clips, set));
-      const bmo = await this.lib.place(scene, 'p_bmo', (o) => { o.position.set(-46, -36.5, 70); o.rotation.y = Math.PI; });
+      // BMO skates a loop about 180 units wide; centre it behind the table.
+      const bmo = await this.lib.place(scene, 'p_bmo', (o) => { o.position.set(-80, -36.5, 92); });
       if (bmo) this.idle(bmo.object, bmo.model.clips, set);
     }
   }
@@ -190,7 +195,7 @@ export class Stage3D {
       front.position.z = 0.42;
       const stand = new Group();
       stand.add(rim, front);
-      stand.rotation.set(-0.5, Math.PI, 0, 'YXZ'); stand.position.y = COIN * 0.98;
+      stand.quaternion.copy(FACING); stand.position.y = COIN * 0.98;
       if (pin.next) stand.scale.setScalar(1.35);
       t.coin.add(shadow(COIN * 2.4, COIN * 2), stand);
       t.coin.userData.stand = stand;
@@ -211,7 +216,9 @@ export class Stage3D {
         const spot = room(spots[0]) > room(spots[1]) ? spots[0] : spots[1];
         if (room(spot) < 6) return;
         const p = await this.prop(`c_${name}`, spot.setY(0.6), 8, set, Math.PI);
-        if (p) this.dirty = true;
+        if (!p) return;
+        p.object.rotation.set(-0.6, Math.PI, 0, 'YXZ'); // lean back towards the high camera
+        this.dirty = true;
       });
     }
   }
@@ -226,9 +233,10 @@ export class Stage3D {
   private async deck(leader: string, lands: Land[], cast: (CardDef | null)[], set: Diorama): Promise<void> {
     if (leader !== this.leader) {
       this.leader = leader;
-      this.seated?.removeFromParent(); this.seated = null;
+      const old = this.seated; this.seated = null;
+      if (old) { old.object.removeFromParent(); set.mixers = set.mixers.filter((m) => m !== old.mixer); }
       const p = await seatLeader(this.lib, set.scene, leader, undefined);
-      if (p && this.leader === leader) { this.seated = p.object; this.idle(p.object, p.model.clips, set); } else p?.object.removeFromParent();
+      if (p && this.leader === leader) this.seated = { object: p.object, mixer: this.idle(p.object, p.model.clips, set) }; else p?.object.removeFromParent();
     }
     await Promise.all(lands.map(async (land, lane) => {
       const old = this.lands.get(lane);
@@ -243,8 +251,8 @@ export class Stage3D {
     await Promise.all(cast.map((c, lane) => this.actor(`d${lane}`, c, v(-7, GROUND, LANE_Z[lane]), 1.25, set)));
   }
   private async recipe(card: CardDef | null, parts: CardDef[], set: Diorama): Promise<void> {
-    const spots = [v(5, TABLE, 15), v(5, TABLE, -15), v(-4, TABLE, 16.5), v(-4, TABLE, -16.5)];
-    await Promise.all([this.actor('result', card, v(-9, TABLE + 4.6, 0), 2, set, true), ...spots.map((at, i) => this.actor(`p${i}`, parts[i] ?? null, at, 1.15, set))]);
+    const spots = [v(10, TABLE, 12), v(10, TABLE, -12), v(-3, TABLE, 15), v(-3, TABLE, -15)];
+    await Promise.all([this.actor('result', card, v(-11, TABLE + 9.6, 0), 1.7, set, true), ...spots.map((at, i) => this.actor(`p${i}`, parts[i] ?? null, at, 1.15, set))]);
   }
   /** Places one card's piece in a named spot, replacing what stood there. */
   private async actor(key: string, card: CardDef | null, at: Vector3, scale: number, set: Diorama, raised = false): Promise<void> {
@@ -262,7 +270,7 @@ export class Stage3D {
     if (p) { group.add(p.body); mine.mixer = p.mixer; if (p.mixer) set.mixers.push(p.mixer); }
     else { const c = cardMesh(this.art, card, 4.6); c.position.y = 3.4; c.rotation.x = -0.2; group.add(c); }
     const w = p?.width ?? 4.6, d = p?.depth ?? 2.6;
-    if (raised) { const base = new Mesh(new CylinderGeometry(4.2, 4.8, 2.3, 40), [basic('#4a3052'), basic(TINT[card.faction]), basic(INK)]); base.position.y = -1.15; group.add(base); }
+    if (raised) { const base = new Mesh(new CylinderGeometry(4.2, 4.8, 6, 40), [basic('#4a3052'), basic(TINT[card.faction]), basic(INK)]); base.position.y = -3; group.add(base); }
     const blob = shadow(w * 1.2, d * 1.5); blob.position.y = raised ? 0.05 : 0.2; group.add(blob);
     set.scene.add(group);
     this.dirty = true;
@@ -291,12 +299,13 @@ export class Stage3D {
     const set = this.sets.get('shop'), c = this.chests[kind], clip = c?.clips.find((x) => x.name === 'open'), z = kind === 'Normal' ? 11 : -11;
     if (!set || calm.matches || this.page !== 'shop') return;
     this.glide(420, fitPose(this.camera, [v(2, TABLE, z + 9), v(2, TABLE, z - 9), v(-4, 13, z)], v(1, 0.4, 0), this.area(), this.W, this.H));
+    // Skip the long wobble before the lid moves (it opens at 2.4 and 3.9 seconds), and show the card just after.
     let length = 500;
     if (c && clip) {
       c.mixer.stopAllAction();
       const a = c.mixer.clipAction(clip).setLoop(LoopOnce, 1);
-      a.clampWhenFinished = true; a.reset().play();
-      length = Math.min(2200, clip.duration * 1000);
+      a.clampWhenFinished = true; a.reset().play(); a.time = kind === 'Normal' ? 1.2 : 2.7;
+      length = 1400;
     }
     await new Promise((r) => setTimeout(r, length));
     this.tweens.burst(set.scene, v(3, 5, z), '#ffd23f', 16, 2);
@@ -319,7 +328,7 @@ export class Stage3D {
     if (this.page === 'map') return { eye: this.mapAt.clone().addScaledVector(MAP_DIR, this.zoom * Math.max(1, (0.75 * r.h) / r.w)), at: this.mapAt.clone(), shift: new Vector2(r.x + r.w / 2 - this.W / 2, r.y + r.h / 2 - this.H / 2) };
     const set = this.sets.get(this.page!)!, dir = set.dir.clone().applyAxisAngle(v(0, 1, 0), this.turn);
     if (!set.points.length) return this.pose;
-    const p = fitPose(this.camera, set.points, dir, r, this.W, this.H);
+    const p = fitPose(this.camera, set.points, dir, r, this.W, this.H, set.low);
     applyPose(this.camera, this.pose, this.W, this.H);
     return p;
   }
