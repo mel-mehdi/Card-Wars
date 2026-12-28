@@ -13,7 +13,7 @@ export class Menus {
   readonly root = h('div', { class: 'menus' });
   private tab: Tab = 'map';
   private filter = { faction: 'All', type: 'All' };
-  constructor(private art: Assets, private profile: Profile, private fight: (q: QuestDef) => void) {}
+  constructor(private art: Assets, private profile: Profile, private fight: (q: QuestDef) => void, private changeFiles: () => void) {}
 
   render(tab: Tab = this.tab): void {
     const keep = tab === this.tab ? this.root.querySelector('main')?.scrollTop ?? 0 : 0;
@@ -142,6 +142,7 @@ export class Menus {
     const p = this.profile, s = p.save.settings;
     const toggle = (key: keyof typeof s, name: string, text: string) => h('label', { class: 'toggle' }, h('input', { type: 'checkbox', checked: s[key], onchange: (e: Event) => { s[key] = (e.target as HTMLInputElement).checked; audio.on = s.sound; p.persist(); } }), h('span', {}, h('b', {}, name), h('br'), text));
     return [h('div', { class: 'settings' }, toggle('sound', 'Sound effects', 'Short synthesised sounds during duels.'), toggle('relaxed', 'Relaxed battle ring', 'Spins 3.5 times slower than in the original game.'), toggle('auto', 'Auto battle', 'Skips the ring: your attacks always hit, and you never block.'),
+      this.art.local ? h('button', { class: 'btn', onclick: () => this.changeFiles() }, 'Replace game files') : null,
       h('button', { class: 'btn red', onclick: async () => { if (await dialog<boolean>('Erase all progress?', (close) => [h('p', {}, 'This deletes your cards, decks, heroes and stars in this browser. It cannot be undone.'), h('div', { class: 'row' }, h('button', { class: 'btn red', onclick: () => close(true) }, 'Erase progress'), h('button', { class: 'btn grey', onclick: () => close(false) }, 'Keep it'))])) { p.reset(); audio.on = true; toast('Progress erased'); this.render(); } } }, 'Erase progress'))];
   }
 }

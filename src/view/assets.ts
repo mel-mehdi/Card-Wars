@@ -1,4 +1,5 @@
 import type { CardDef, Faction, GameData } from '../engine/types';
+import type { FileSet } from './game-files';
 
 export const FONT = '"Arial Rounded MT Bold", "Baloo 2", "Trebuchet MS", system-ui, sans-serif';
 export const INK = '#1a1420';
@@ -25,19 +26,27 @@ export function label(g: G, text: string, x: number, y: number, size: number, fi
 export class Assets {
   private pages: HTMLImageElement[] = [];
   private cache = new Map<string, HTMLCanvasElement>();
-  constructor(readonly data: GameData, private base: string) {}
+  /** `local` is true when the art came from the player's own files instead of the server. */
+  constructor(readonly data: GameData, readonly local: boolean) {}
 
-  static async load(base: string, progress: (done: number, total: number) => void): Promise<Assets> {
+  /** Data published next to the site, or null when this copy ships without it. */
+  static async published(base: string): Promise<GameData | null> {
     const res = await fetch(`${base}data.json`);
-    if (!res.ok || !res.headers.get('content-type')?.includes('json')) throw new Error('missing');
-    const a = new Assets((await res.json()) as GameData, base);
+    if (res.status >= 500) throw new Error(`The server answered with error ${res.status}.`);
+    // Hosts often answer unknown paths with the start page, so check the type as well.
+    return res.ok && res.headers.get('content-type')?.includes('json') ? ((await res.json()) as GameData) : null;
+  }
+  static async load(data: GameData, source: string | FileSet, progress: (done: number, total: number) => void): Promise<Assets> {
+    const a = new Assets(data, typeof source !== 'string');
     let done = 0;
     const total = a.data.atlases.length;
     progress(0, total);
     a.pages = await Promise.all(a.data.atlases.map(async (name) => {
       const img = new Image();
-      img.src = `${a.base}${name}.webp`;
-      await img.decode();
+      const url = typeof source === 'string' ? `${source}${name}.webp` : URL.createObjectURL(source.get(`${name}.webp`)!);
+      img.src = url;
+      try { await img.decode(); } catch { throw new Error(`${name}.webp could not be read.`); }
+      if (typeof source !== 'string') URL.revokeObjectURL(url);
       progress(++done, total);
       return img;
     }));

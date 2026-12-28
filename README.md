@@ -21,6 +21,12 @@ The importer looks for `../Card Wars/Card Wars_Data`; pass another path with `np
 
 **Do not publish `public/game/` or `dist/`.** Both contain art and text that belong to the original rights holders. Git ignores both.
 
+## Host it
+
+A site built from this repository contains no game art. On first visit it asks for the files in your `public/game/` folder (`data.json` and the `.webp` images) and keeps them in that browser. Nothing is uploaded. Repeat this once in each browser you play in, and use **Settings > Replace game files** after a new import.
+
+Progress is also saved per browser and per address, so the hosted site and localhost each have their own.
+
 ## Controls
 
 Tap or drag a card to a glowing lane. Tap one of your creatures to floop it, or your hero to use their ability.
