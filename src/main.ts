@@ -31,7 +31,7 @@ function askForFiles(problem = ''): Promise<FileSet> {
 async function loadAssets(): Promise<Assets> {
   const show = (): ((n: number, total: number) => void) => {
     const fill = h('i');
-    app.replaceChildren(h('div', { class: 'splash' }, h('h1', {}, 'Card Wars'), h('div', { class: 'progress' }, fill), h('p', {}, 'Shuffling the cards')));
+    app.replaceChildren(h('div', { class: 'splash' }, h('h1', {}, 'Card Wars'), h('div', { class: 'progress' }, fill), h('p', {}, 'Shuffling the cards'), h('p', { class: 'credit' }, 'Created by el_mehdi_m')));
     return (n, total) => { fill.style.width = `${(n / total) * 100}%`; };
   };
   const base = `${import.meta.env.BASE_URL}game/`;

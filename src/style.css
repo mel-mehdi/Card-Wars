@@ -33,7 +33,7 @@ button:disabled { cursor: not-allowed; }
 
 .splash { height: 100%; display: grid; place-content: center; justify-items: center; gap: 18px; color: var(--paper); text-align: center; padding: 24px; }
 .splash h1 { font-size: clamp(2.6rem, 9vw, 5rem); color: var(--gold); -webkit-text-stroke: 10px var(--ink); paint-order: stroke fill; }
-.splash p { max-width: 46ch; }
+.splash p { max-width: 46ch; } .splash .credit { margin-top: 14px; color: var(--gold); font-weight: 700; }
 .progress { width: min(320px, 70vw); height: 18px; border: 3px solid var(--ink); border-radius: 10px; background: var(--plum); overflow: hidden; }
 .progress i { display: block; height: 100%; width: 0; background: var(--green); transition: width .2s; }
 
