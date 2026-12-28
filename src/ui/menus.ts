@@ -1,7 +1,7 @@
 import type { CardDef, Land, QuestDef } from '../engine/types';
 import { leaderHp } from '../engine/battle';
 import type { Profile, Rewards, SavedDeck } from '../meta/save';
-import { ICON, LAND_NAME, type Assets } from '../view/assets';
+import { ICON, LAND_NAME, TINT, type Assets } from '../view/assets';
 import { audio, sfx } from '../view/sound';
 import { dialog, h, toast } from './dom';
 
@@ -81,8 +81,9 @@ export class Menus {
     const owned = Object.keys(s.cards).flatMap((id) => p.cardById.get(id) ?? [])
       .filter((c) => (this.filter.faction === 'All' || c.faction === this.filter.faction) && (this.filter.type === 'All' || c.type === this.filter.type))
       .sort((a, b) => a.faction.localeCompare(b.faction) || a.cost - b.cost || a.name.localeCompare(b.name));
+    const tint = (v: string) => (v in TINT ? `--tint: ${TINT[v as Land]}` : undefined);
     const pick = (name: string, value: string, options: [string, string][], set: (v: string) => void) => h('label', { class: 'field' }, h('span', {}, name),
-      h('select', { onchange: (e: Event) => { set((e.target as HTMLSelectElement).value); this.render(); } }, ...options.map(([v, t]) => h('option', { value: v, selected: v === value }, t))));
+      h('select', { style: tint(value), onchange: (e: Event) => { set((e.target as HTMLSelectElement).value); this.render(); } }, ...options.map(([v, t]) => h('option', { value: v, style: tint(v), selected: v === value }, t))));
     return [
       h('div', { class: 'deckbar' },
         h('div', { class: 'row' }, ...s.decks.map((x, i) => h('button', { class: 'mini', 'aria-pressed': String(i === s.deck), onclick: () => { s.deck = i; p.persist(); this.render(); } }, x.name)),

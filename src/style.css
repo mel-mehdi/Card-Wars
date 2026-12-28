@@ -59,9 +59,30 @@ main > * { min-width: 0; }
 .deckbar { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; } .hero, .versus { display: flex; gap: 14px; align-items: flex-start; }
 .hero .sprite, .versus .sprite { border: 3px solid var(--ink); border-radius: 12px; } .hero > div, .versus > div { display: grid; gap: 6px; min-width: 0; }
 .hero .btn { justify-self: start; }
-.lands { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; max-width: 720px; }
-.field { display: grid; gap: 2px; font-size: .84rem; } select { border: 2px solid var(--ink); border-radius: 9px; background: #fffaf0; padding: 8px; min-height: 42px; min-width: 0; }
-.collection-head { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; margin-top: 10px; } .collection-head h2 { margin-right: auto; }
+.lands { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; max-width: 760px; }
+.field { display: grid; gap: 2px; font-size: .84rem; }
+select {
+  appearance: none; width: 100%; min-width: 0; min-height: 44px; padding: 8px 40px 11px 12px; cursor: pointer;
+  border: 3px solid var(--ink); border-radius: 12px; font-size: .95rem; font-weight: 700; text-overflow: ellipsis;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 10'%3E%3Cpath d='M2 2l6 6 6-6' fill='none' stroke='%231a1420' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 13px top calc(50% - 1px) / 15px 10px var(--tint, #fffaf0);
+  box-shadow: inset 0 -4px 0 rgb(26 20 32 / .16);
+}
+select:hover { filter: brightness(1.05); }
+select:focus-visible { box-shadow: 0 0 0 6px var(--ink); }
+option { background: #fffaf0; color: var(--ink); }
+/* Browsers that allow it also get a themed list; the rest keep the system one. */
+@supports (appearance: base-select) {
+  select, ::picker(select) { appearance: base-select; }
+  select { display: flex; align-items: center; }
+  select::picker-icon { display: none; }
+  ::picker(select) { margin-block: 6px; padding: 5px; border: 3px solid var(--ink); border-radius: 12px; background: #fffaf0; box-shadow: 0 6px 0 rgb(26 20 32 / .3); }
+  option { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 6px 12px 6px 8px; border-radius: 8px; }
+  option::checkmark { order: 1; margin-left: auto; }
+  option[style]::before { content: ""; width: 18px; height: 18px; flex: none; border: 2px solid var(--ink); border-radius: 50%; background: var(--tint); }
+  option:hover, option:focus-visible { background: var(--paper-deep); outline: none; box-shadow: none; }
+  option:checked { background: var(--gold); }
+}
+.collection-head { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; margin-top: 10px; } .collection-head h2 { margin-right: auto; } .collection-head .field { flex: 0 1 180px; }
 .cards { display: flex; flex-wrap: wrap; gap: 12px; } .slot { width: 108px; display: grid; gap: 4px; text-align: center; }
 .card-btn { border: 0; padding: 0; background: none; border-radius: 7px; } .card-btn:hover { filter: brightness(1.08); }
 .chests, .recipes { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 16px; }
@@ -88,5 +109,5 @@ main > * { min-width: 0; }
 .actions { display: grid; gap: 6px; } .wide .actions { grid-auto-flow: column; grid-auto-columns: 1fr; } .big { min-height: 60px; font-size: 1.3rem; } .wide .big { min-height: 48px; }
 .tools { display: flex; gap: 6px; flex-wrap: wrap; } .tools .mini { flex: 1; white-space: nowrap; } .wide .tools { position: absolute; top: 6px; right: 8px; } .wide .copy h3 { padding-right: 190px; } .wide .tools .mini { padding: 2px 8px; min-height: 28px; font-size: .76rem; }
 @media (max-height: 480px) { .panel:not(.wide) { padding: 6px; gap: 5px; font-size: .84rem; } .panel:not(.wide) .btn { min-height: 36px; padding: 4px 8px; } .panel:not(.wide) .mini { min-height: 28px; padding: 2px 6px; font-size: .74rem; } }
-@media (max-width: 560px) { nav { width: 100%; justify-content: space-between; } .tab { padding: 8px 9px; font-size: .92rem; } }
+@media (max-width: 560px) { .collection-head h2 { flex: 1 0 100%; } .collection-head .field { flex: 1 1 0; } nav { width: 100%; justify-content: space-between; } .tab { padding: 8px 9px; font-size: .92rem; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
