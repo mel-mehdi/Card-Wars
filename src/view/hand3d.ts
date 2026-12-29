@@ -114,9 +114,10 @@ export class Hand3D {
     return i;
   }
   /** Flies a played card to its landscape, where it turns into the creature. Resolves on arrival. */
-  deliver(uid: number, def: CardDef, side: Side, target: () => [number, number]): Promise<void> {
+  deliver(uid: number, def: CardDef, side: Side, source: [number, number], target: () => [number, number]): Promise<void> {
     if (calm.matches) return Promise.resolve();
-    const i = this.take(uid, def, side), from = { ...i.now }, length = side === 0 ? 0.44 : 0.62; let t = 0;
+    const known = this.items.has(uid), i = this.take(uid, def, side); if (!known && side === 1) [i.now.x, i.now.y] = source;
+    const from = { ...i.now }, length = side === 0 ? 0.44 : 0.62; let t = 0;
     return new Promise((done) => {
       i.flight = (dt) => {
         t += dt / length; const k = Math.min(1, t), e = ease(k), [x, y] = target(), arc = Math.sin(k * Math.PI);

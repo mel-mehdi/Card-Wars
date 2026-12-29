@@ -22,19 +22,23 @@ const ramp = ((): DataTexture => {
 
 const NOISE = 'float hash3(vec3 p){ p = fract(p * .3183099 + .1); p *= 17.; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }\nfloat grain(vec3 x){ vec3 i = floor(x), f = fract(x); f = f * f * (3. - 2. * f); return mix(mix(mix(hash3(i), hash3(i + vec3(1,0,0)), f.x), mix(hash3(i + vec3(0,1,0)), hash3(i + vec3(1,1,0)), f.x), f.y), mix(mix(hash3(i + vec3(0,0,1)), hash3(i + vec3(1,0,1)), f.x), mix(hash3(i + vec3(0,1,1)), hash3(i + vec3(1,1,1)), f.x), f.y), f.z); }\n';
 /** Adds a rim of light, hit flashes and dissolving to a material. */
-export function wear(m: Material, s: Skin, rim: number): void {
+/** `ghost` makes it a projection, like the creatures the cards call up in the show: lit from inside, see-through, brightest at its edges. */
+export function wear(m: Material, s: Skin, rim: number, ghost = false): void {
   m.onBeforeCompile = (p) => {
-    Object.assign(p.uniforms, { uFlash: s.flash, uTint: s.tint, uGone: s.gone, uEdge: s.edge, uDim: s.dim });
+    Object.assign(p.uniforms, { uTime: TIME, uFlash: s.flash, uTint: s.tint, uGone: s.gone, uEdge: s.edge, uDim: s.dim });
     p.vertexShader = p.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vRest;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvRest = position;');
-    p.fragmentShader = p.fragmentShader.replace('#include <common>', `#include <common>\nvarying vec3 vRest; uniform float uFlash, uGone, uDim; uniform vec3 uTint, uEdge;\n${NOISE}`)
+    p.fragmentShader = p.fragmentShader.replace('#include <common>', `#include <common>\nvarying vec3 vRest; uniform float uTime, uFlash, uGone, uDim; uniform vec3 uTint, uEdge;\n${NOISE}`)
       .replace('#include <map_fragment>', '#include <map_fragment>\nfloat left_ = 1.; if (uGone > 0.) { left_ = grain(vRest * 3.2) * .8 + grain(vRest * 9.) * .2 - uGone * 1.12 + .06; if (left_ < 0.) discard; }')
       .replace('#include <opaque_fragment>', `${rim ? `float rim_ = pow(1. - clamp(dot(normal, normalize(vViewPosition)), 0., 1.), 2.6); outgoingLight += (diffuseColor.rgb * .75 + .16) * rim_ * ${rim.toFixed(2)};` : ''}
         outgoingLight = mix(outgoingLight, outgoingLight * vec3(.42, .38, .58), uDim);
         outgoingLight = mix(outgoingLight, uTint, uFlash);
+        ${ghost ? `float side_ = pow(1. - clamp(abs(dot(normal, normalize(vViewPosition))), 0., 1.), 1.7), line_ = .5 + .5 * sin(gl_FragCoord.y * 1.1 + uTime * 5.);
+        outgoingLight = outgoingLight * (.92 + .05 * line_) + diffuseColor.rgb * .3 + mix(diffuseColor.rgb, uEdge, .3) * side_ * .45;
+        diffuseColor.a *= mix(.86, 1., max(side_, max(uFlash, uDim * .5)));` : ''}
         if (uGone > 0.) outgoingLight = mix(uEdge * 2.6, outgoingLight, smoothstep(0., .13, left_));
         #include <opaque_fragment>`);
   };
-  m.customProgramCacheKey = () => `wear${rim}`;
+  m.customProgramCacheKey = () => `wear${rim}${ghost}`;
 }
 /** Bends plants in the wind. `up` is the axis that grows, `from` the height where they start to move. */
 export function sway(m: Material, amount: number, up: 'y' | 'z', from = 0): void {
@@ -135,14 +139,30 @@ function leaves(g: BufferGeometry): void {
 }
 /** Gives one copy of a character its own materials, so it can flash and dissolve alone. */
 export function ownSkin(root: Object3D, edge: string): Skin {
-  const s = skin(edge), done = new Map<Material, Material>();
+  const s = skin(edge), done = new Map<Material, Material>(), fronts: Mesh[] = [];
   root.traverse((o) => {
     if (!(o instanceof Mesh)) return;
     const old = o.material as Material & { map?: Texture | null };
     let m = done.get(old);
-    if (!m) { m = old.clone(); wear(m, s, o.userData.hull || !(m instanceof MeshToonMaterial) ? 0 : 0.55); done.set(old, m); }
+    const body = !o.userData.hull && old instanceof MeshToonMaterial, ghost = body && !old.transparent;
+    if (!m) {
+      m = old.clone(); wear(m, s, body ? 0.55 : 0, ghost); done.set(old, m);
+      if (ghost) { m.transparent = true; m.depthWrite = false; }
+      if (o.userData.hull) { m.transparent = true; (m as MeshBasicMaterial).color.multiplyScalar(1.25); }
+    }
     o.material = m;
+    // The outline is drawn after the body's depth, so it frames the shape and does not fill it.
+    if (o.userData.hull) o.renderOrder = 6;
+    if (ghost) { o.renderOrder = 7; fronts.push(o); }
   });
+  // Only the nearest surface may show, or arms and wings would be seen through each other: lay the depth down first.
+  const veils = new Map<Material, Material>();
+  for (const o of fronts) {
+    const front = o.material as MeshToonMaterial; let veil = veils.get(front);
+    if (!veil) { veil = new MeshBasicMaterial({ map: front.map, alphaTest: front.alphaTest, side: front.side, colorWrite: false, transparent: true }); wear(veil, s, 0); veils.set(front, veil); }
+    const copy = o.clone(false) as Mesh; copy.material = veil; copy.renderOrder = 5; copy.castShadow = copy.receiveShadow = false; copy.userData = { veil: true };
+    o.parent!.add(copy);
+  }
   return s;
 }
 

@@ -40,6 +40,20 @@ class Bender {
     for (const [bone, local] of jobs) { const was = bone.quaternion.clone(); bone.quaternion.premultiply(local).normalize(); this.bent.set(bone, { was, now: bone.quaternion.clone() }); }
     this.turns.clear();
   }
+  /** Turns a chain of bones (nearest the hand first) until the hand gets to a point in the scene. Call after `apply`. */
+  reach(chain: Object3D[], hand: Object3D, to: Vector3, weight: number): void {
+    if (weight < 0.01 || !chain.length) return;
+    this.root.updateWorldMatrix(true, true);
+    const at = new Vector3(), end = new Vector3(), goal = hand.getWorldPosition(new Vector3()).lerp(to, weight), before = chain.map((b) => b.quaternion.clone());
+    for (let i = 0; i < 5; i++) for (const bone of chain) {
+      bone.getWorldPosition(at); hand.getWorldPosition(end);
+      this.q.setFromUnitVectors(end.sub(at).normalize(), goal.clone().sub(at).normalize());
+      bone.parent!.getWorldQuaternion(this.parent);
+      bone.quaternion.premultiply(this.parent.clone().invert().multiply(this.q).multiply(this.parent)).normalize();
+      bone.updateWorldMatrix(false, true);
+    }
+    chain.forEach((bone, i) => this.bent.set(bone, { was: this.bent.get(bone)?.was ?? before[i], now: bone.quaternion.clone() }));
+  }
 }
 
 export type Build = 'punch' | 'swing' | 'pounce' | 'dive' | 'lash' | 'squash' | 'stomp' | 'cast' | 'still';
@@ -283,6 +297,12 @@ export class Hero {
   }
   mood(m: Mood): void { if (this.stuck || calm.matches) return; this.act(m); if (m === 'defeated') this.stuck = true; }
   look(left: number | null): void { this.watch = left; }
+  private cards: { hand: Object3D; chain: Object3D[]; at: Vector3; up: number } | null = null;
+  /** Holds a hand of cards up at a point in the scene, until all is lost. */
+  carry(mount: Object3D, at: Vector3): void {
+    const chain: Object3D[] = []; for (let o = mount.parent; o; o = o.parent) if (/arm/i.test(o.name)) chain.push(o); else if (chain.length) break;
+    this.cards = { hand: mount, chain, at, up: 1 };
+  }
   private show(): void {
     for (const f of this.faces) {
       const [open, shut] = f.sheet[Math.max(0, ORDER.indexOf(this.face === 'rare' ? 'play' : this.face))], cell = this.shut > 0 && shut !== undefined ? shut : open;
@@ -301,5 +321,6 @@ export class Hero {
     this.gaze = damp(this.gaze, this.free || this.stuck ? 0 : this.watch === null ? wander : clamp(this.watch / 34, -0.5, 0.5), 3.5, dt);
     this.bend.add(this.head, this.watch === null ? 0.02 : 0.1 * (this.free ? 0 : 1), this.gaze, Math.sin(this.clock * 0.6) * 0.02); this.bend.add(this.chest, Math.sin(this.clock * 1.7) * 0.012, this.gaze * 0.2);
     this.bend.apply();
+    if (this.cards) { const c = this.cards; c.up = damp(c.up, this.stuck ? 0 : 1, 5, dt); this.bend.reach(c.chain, c.hand, c.at.clone().add(new Vector3(0, Math.sin(this.clock * 1.1) * 0.35, this.gaze * 1.5)), c.up); }
   }
 }

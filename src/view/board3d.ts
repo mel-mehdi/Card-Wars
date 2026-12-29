@@ -1,4 +1,4 @@
-import { AnimationMixer, Box3, Color, Group, Mesh, MeshBasicMaterial, PerspectiveCamera, Plane, Raycaster, Scene, SkinnedMesh, Vector2, Vector3, type Object3D, type PlaneGeometry } from 'three';
+import { AnimationMixer, Box3, Color, Group, Mesh, MeshBasicMaterial, PerspectiveCamera, Plane, PlaneGeometry, Raycaster, Scene, ShaderMaterial, SkinnedMesh, Vector2, Vector3, type Object3D } from 'three';
 import { foeOf, type Battle } from '../engine/battle';
 import { LANES, type Card, type CardDef, type Land, type QuestDef, type RingResult, type Side } from '../engine/types';
 import { INK, roundRect, TINT, type Assets } from './assets';
@@ -9,13 +9,16 @@ import type { Rect } from './layout';
 import { rig, TIME, type Rig, type Skin } from './look';
 import { Hero, Puppet, type Mood } from './motion';
 import { Pipeline } from './render';
-import { dressPlace } from './scenery';
+import { dressPlace, Fields } from './scenery';
+import { Tabletop } from './tabletop';
 
 export type { Mood };
 /** What happened to a creature, for its reaction. */
-export type React = 'hit' | 'block' | 'counter' | 'heal' | 'buff' | 'debuff' | 'floop';
+export type React = 'hit' | 'burn' | 'block' | 'counter' | 'heal' | 'buff' | 'debuff' | 'floop';
 interface Actor { uid: number; def: CardDef; side: Side; lane: number; slot: Group; puppet: Puppet | null; mixer: AnimationMixer | null; skin: Skin | null; height: number; width: number; depth: number; building: boolean; landed: boolean }
 
+/** Light that a spell of each kind throws over the room. */
+const MOOD: Record<string, string> = { Corn: '#ffb52e', Plains: '#3a8dff', Swamp: '#57b04a', Sand: '#ff7a2e', Cotton: '#ff7fc0', Universal: '#ff4a26' };
 const CREATURE_X = 6.4, BUILDING_X = 17.6, BOARD_X = 23;
 const sign = (side: Side): number => (side === 0 ? 1 : -1);
 
@@ -28,6 +31,7 @@ export class Board3D {
   onLost: (() => void) | null = null;
   private pipe: Pipeline; private light: Rig;
   private scene = new Scene();
+  private top: Tabletop; private fields: Fields | null = null;
   private camera = new PerspectiveCamera(36, 1, 2, 2400);
   private lib = new Library();
   private tweens = new Tweens();
@@ -42,6 +46,7 @@ export class Board3D {
   private focused: { lane: number; right: boolean } | null = null;
   /** Camera movement on top of its place: a shake that dies away, a push towards the action, and the player's own zoom. */
   private shake = 0; private push = { now: 0, goal: 0, at: new Vector3() }; private zoom = { now: 0, goal: 0, at: new Vector3() }; private nudged = false;
+  private gloom = { now: 0, goal: 0 }; private floods = 0; private close = false; private duels = 0;
   private over = false; private freeze = 0; private lastHit: { power: number; crit: boolean } = { power: 1, crit: false };
   private last = 0;
 
@@ -54,6 +59,7 @@ export class Board3D {
     this.scene.background = new Color('#33223d');
     this.hand = new Hand3D(art);
     this.fx = new Effects(this.scene, this.lib);
+    this.top = new Tabletop(this.scene, art, this.tweens);
     const frame = paint(256, 128, (g) => { g.lineWidth = 9; g.strokeStyle = '#fff'; g.shadowColor = '#fff'; g.shadowBlur = 16; roundRect(g, 14, 14, 228, 100, 14); g.stroke(); g.stroke(); g.shadowBlur = 0; g.globalAlpha = 0.16; g.fillStyle = '#fff'; g.fill(); });
     for (const side of [0, 1] as Side[]) for (let lane = 0; lane < LANES; lane++) {
       const plane = (material: MeshBasicMaterial, y: number) => {
@@ -75,6 +81,7 @@ export class Board3D {
     const { players } = this.battle;
     await Promise.all([this.arena(), this.opponent(), ...players.flatMap((p, side) => p.lanes.map((l, i) => landscape(this.lib, this.art, this.scene, side === 0, i, l.land)))]);
     if (this.lib.dead) return;
+    if (this.lib.index) this.fields = new Fields(this.scene, players.map((p) => p.lanes.map((l) => l.land)));
     this.sync(true);
     void this.preload([...players[0].hand, ...players[1].hand, ...players[0].deck, ...players[1].deck]);
   }
@@ -90,8 +97,9 @@ export class Board3D {
       const loop = p?.model.clips.find((c) => c.name === 'loop');
       if (loop) { const mixer = new AnimationMixer(p!.object); mixer.clipAction(loop).play(); mixer.update(0); this.mixers.add(mixer); }
     }
-    if (!done[0] && !lib.dead) scene.add(woodTable());
     if (lib.dead) return;
+    const plain = done[0] ? null : woodTable(); if (plain) scene.add(plain);
+    this.top.settle(done[0]?.object ?? plain);
     if (!calm.matches) scene.add(air(this.quest.place));
     if (done[1]) dressPlace(scene, done[1].object, this.quest.place);
   }
@@ -105,6 +113,7 @@ export class Board3D {
     const box = new Box3().setFromObject(p.object, true), neck = head ? new Vector3().setFromMatrixPosition(head.matrixWorld) : new Vector3(-60, box.max.y, 0);
     this.seat = { object: p.object, y: p.object.position.y, x: neck.x, top: Math.min(box.max.y, neck.y + 14) };
     this.lower();
+    const mount = this.top.seat(p.object); if (mount) this.foe.carry(mount, new Vector3(p.object.position.x + 17, GROUND + 3.2, -10.5));
   }
   /** Very tall opponents slide down in their chair until the picture shows their face. */
   private lower(): void {
@@ -128,6 +137,7 @@ export class Board3D {
     }));
     for (const [key, a] of this.actors) if (wanted.get(key)?.card.uid !== a.uid) { this.actors.delete(key); this.leave(a); }
     for (const [key, w] of wanted) if (!this.actors.has(key)) void this.enter(key, w.card, w.side, w.lane, quiet);
+    this.top.sync(this.battle, quiet);
   }
   private async enter(key: string, card: Card, side: Side, lane: number, quiet: boolean): Promise<void> {
     const slot = new Group(), building = key.endsWith('b'), fresh = !quiet && !calm.matches;
@@ -136,7 +146,7 @@ export class Board3D {
     const actor: Actor = { uid: card.uid, def: card.def, side, lane, slot, puppet: null, mixer: null, skin: null, height: 6, width: 5, depth: 4, building, landed: !fresh };
     this.actors.set(key, actor);
     // The card travels from the hand to its landscape while the model gets ready.
-    const flight = fresh ? this.hand.deliver(card.uid, card.def, side, () => this.project(slot.position.x, GROUND + 2.5, slot.position.z)) : Promise.resolve();
+    const o = this.top.origin(side), flight = fresh ? this.hand.deliver(card.uid, card.def, side, this.project(o.x, o.y + 3, o.z), () => this.project(slot.position.x, GROUND + 2.5, slot.position.z)) : Promise.resolve();
     const [p] = await Promise.all([piece(this.lib, this.art, card.def, fresh, true), flight]), { body } = p;
     if (this.lib.dead || !slot.parent || !this.actors.has(key) || this.actors.get(key) !== actor) return;
     // Models face the other side of the table; standing cards face the player so they can be read.
@@ -149,6 +159,7 @@ export class Board3D {
     const land = this.landAt(side, lane);
     actor.puppet.onBeat = (b) => this.beat(actor, b, land);
     if (!building) actor.puppet.tired = !!this.battle.creatureAt(side, lane)?.flooped;
+    if (!building) this.top.wipe(side, lane);
     if (!fresh) return;
     const { skin } = p, color = TINT[card.def.faction], big = Math.min(1.35, 0.75 + Math.max(p.width, p.depth) / 16);
     this.fx.summon(slot.position, color, this.landAt(side, lane), big);
@@ -191,6 +202,7 @@ export class Board3D {
     if (!a?.puppet || calm.matches) return 150;
     const { puppet } = a, blocked = !!target && guard !== 'miss', crit = hit === 'crit', gap = target ? CREATURE_X * 2 - (a.depth + target.depth) * 0.36 : CREATURE_X * 2 + 4.5;
     puppet.play(hit === 'miss' ? 'miss' : 'attack', Math.max(2.5, gap));
+    if (this.focused || crit) this.duel(lane, puppet.contact);
     this.lastHit = { power: Math.min(2, 0.8 * puppet.weight + (crit ? 0.6 : 0.15)), crit };
     const at = new Vector3(-sign(side) * 3, GROUND + 3, LANE_Z[lane]);
     this.push.goal = crit ? 0.13 : 0.075; this.push.at.copy(at); this.glance(LANE_Z[lane]);
@@ -215,6 +227,7 @@ export class Board3D {
     const at = this.middle(a, 0.55), { skin, puppet } = a, color = TINT[a.def.faction];
     const flash = (c: string, k = 0.85, ms = 240) => { if (!skin) return; skin.tint.value.set(c); this.tweens.add(ms, (t) => { skin.flash.value = k * (1 - t) ** 2; }); };
     if (kind === 'hit') { flash('#ffffff'); puppet?.play('hit'); }
+    if (kind === 'burn') { flash('#ff9a3a', 0.9, 700); puppet?.play('hit'); this.fx.flames(at, 0.7 + a.width / 14); this.thump(at, 0.9, 0); }
     if (kind === 'block' || kind === 'counter') { flash('#8fd8ff', 0.5); puppet?.play('block'); this.fx.shield(at.add(new Vector3(-sign(side) * a.depth * 0.6, 0, 0)), kind === 'counter'); this.thump(at, kind === 'counter' ? 0.8 : 0.4, 0); }
     if (kind === 'heal') { flash('#9dff9a', 0.5, 500); this.fx.heal(at); }
     if (kind === 'buff' || kind === 'debuff') { flash(kind === 'buff' ? '#ffe98a' : '#b98aff', 0.45, 450); this.fx.power(at, kind === 'buff'); }
@@ -229,8 +242,28 @@ export class Board3D {
   cast(card: CardDef, side: Side): void {
     if (calm.matches) return;
     const at = new Vector3(-sign(side) * -4, GROUND + 6, 0), color = TINT[card.faction];
+    this.flood(MOOD[card.faction] ?? '#a86bff', 0.72, 1.9);
     this.nudged = true;
     void this.hand.showSpell(card, side, () => { this.nudged = true; this.fx.spell(at, color); this.thump(at, 0.8, 0); });
+  }
+  /** Fills the room with coloured light for a while. */
+  private flood(color: string, power: number, seconds: number): void {
+    this.pipe.hue.set(color); this.gloom.goal = power;
+    const id = ++this.floods; this.fx.after(seconds, () => { if (this.floods === id) this.gloom.goal = 0; });
+  }
+  /** Marks the spot where a creature was destroyed. */
+  scorch(side: Side, lane: number): void {
+    if (this.battle.creatureAt(side, lane)) return;
+    const mark = () => { this.top.splat(side, lane, CREATURE_X); if (!calm.matches) this.fx.ink(new Vector3(sign(side) * CREATURE_X, GROUND, LANE_Z[lane])); };
+    if (calm.matches) mark(); else this.fx.after(0.62, mark);
+  }
+  /** Drops the camera to the ground beside the fighters, with the opponent towering behind them, then returns. */
+  private duel(lane: number, contact: number): void {
+    if (this.portrait || this.over) return;
+    const z = LANE_Z[lane], s = z > 0 ? -1 : 1, id = ++this.duels;
+    this.close = true;
+    this.travel({ eye: new Vector3(27, GROUND + 7.6, z + s * 9.5), at: new Vector3(-9, GROUND + 5.6, z + s * 0.6), shift: new Vector2((this.view.x + this.view.w / 2 - this.W / 2) * 0.7, 0) }, 330);
+    this.fx.after(contact + 0.78, () => { if (this.duels !== id || !this.close) return; this.close = false; this.travel(this.wanted(), 520); });
   }
   /** The end of the duel: creatures cheer or hang their heads, and the camera moves in on the opponent. */
   finale(won: boolean): void {
@@ -238,7 +271,20 @@ export class Board3D {
     if (calm.matches) return;
     for (const a of this.actors.values()) if (!a.building) a.puppet?.play((a.side === 0) === won ? 'cheer' : 'slump');
     this.fx.finale(won);
+    this.close = false; this.gloom.goal = 0;
+    const cheering = [...this.actors.values()].some((a) => a.side === 0 && !a.building);
+    if (won && cheering && !this.portrait) { this.rays(new Vector3(62, 4, 0), -1); this.travel({ eye: new Vector3(-27, GROUND + 12.5, 0), at: new Vector3(16, GROUND + 5.5, 0), shift: this.goal.shift.clone().setY(0) }, 1500); return; }
+    if (!won) this.rays(new Vector3(-118, 6, 0), 1);
     this.travel({ eye: this.goal.eye.clone().lerp(new Vector3(-20, 14, 0), 0.34), at: this.goal.at.clone().lerp(new Vector3(-50, 6, 0), 0.6), shift: this.goal.shift }, 1600);
+  }
+  /** Turning rainbow beams behind the winner. */
+  private rays(at: Vector3, face: number): void {
+    const m = new Mesh(new PlaneGeometry(1, 1), new ShaderMaterial({ uniforms: { uTime: TIME, k: { value: 0 } }, transparent: true,
+      vertexShader: 'varying vec2 p; void main(){ p = uv - .5; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }',
+      fragmentShader: `uniform float uTime, k; varying vec2 p; vec3 hue(float h){ return clamp(abs(fract(h + vec3(0., .667, .333)) * 6. - 3.) - 1., 0., 1.); }
+        void main(){ float a = atan(p.y, p.x) / 6.28318 + uTime * .035, n = floor(a * 21.), r = length(p) * 2.; vec3 c = pow(mix(vec3(1.), hue(n / 7.), .86), vec3(1.7)) * .85; float a_ = smoothstep(r, r + .12, k * 1.5); if (a_ < .02) discard; gl_FragColor = vec4(c, a_); }` }));
+    m.position.copy(at); m.rotation.y = (face * Math.PI) / 2; m.scale.setScalar(face > 0 ? 300 : 210); m.renderOrder = -2; this.scene.add(m);
+    this.tweens.add(900, (t) => { m.material.uniforms.k.value = easeOut(t); });
   }
   private glance(z: number): void {
     this.foe?.look(-z);
@@ -261,12 +307,14 @@ export class Board3D {
     if (calm.matches || !this.foe) return;
     const z = 15, start: Pose = { eye: new Vector3(-22, 13, z), at: new Vector3(-62, 5, -2), shift: this.goal.shift.clone() };
     this.travel(this.goal, 2100, start);
+    this.fields?.grow(0.9);
     this.apply(start);
     this.foe.mood('happy');
   }
   /** Moves in on one lane for the battle ring; null returns to the whole table. */
   focus(lane: number | null, ringOnRight = false): void {
-    if (lane === (this.focused?.lane ?? null)) return;
+    if (lane === (this.focused?.lane ?? null) && !this.close) return;
+    this.close = false;
     this.focused = lane === null ? null : { lane, right: ringOnRight };
     if (lane !== null) this.zoom.goal = 0;
     this.travel(this.wanted(), 620);
@@ -357,6 +405,7 @@ export class Board3D {
     }
     const { push, zoom } = this, glide = (v: { now: number; goal: number }, speed: number) => { const d = v.goal - v.now; v.now = Math.abs(d) < 0.002 ? v.goal : v.now + d * (1 - Math.exp(-speed * real)); return d !== 0; };
     const nudged = [glide(push, 9), glide(zoom, 8), this.shake > 0.01].some(Boolean);
+    glide(this.gloom, 5); this.pipe.mood = this.gloom.now;
     this.shake = this.shake > 0.01 ? this.shake * Math.exp(-6.5 * real) : 0;
     if (nudged || this.nudged) moved = true;
     this.nudged = nudged;
@@ -368,18 +417,20 @@ export class Board3D {
         if (a.skin) { const goal = a.puppet?.tired ? 0.5 : 0; a.skin.dim.value += (goal - a.skin.dim.value) * Math.min(1, real * 5); }
       }
       this.foe?.update(dt);
+      this.top.update(dt);
     }
     this.tweens.run(now);
     this.fx.update(dt, real);
     const beat = calm.matches ? 1 : 0.78 + 0.22 * Math.sin(now / 210);
     for (const { mesh, color, hot } of this.lit) { mesh.material.color.copy(color).multiplyScalar(hot ? 2.3 : 1.25 + beat * 0.3); mesh.material.opacity = hot ? 1 : beat; }
     this.hand.update(real);
-    this.pipe.render(this.scene, this.camera, this.hand.visible ? this.hand : null);
+    this.pipe.render(this.scene, this.camera, this.hand.visible && !this.over ? this.hand : null);
     return moved;
   }
   destroy(): void {
     this.lib.dispose();
     this.hand.dispose();
+    this.top.dispose();
     dispose(this.scene);
     this.pipe.dispose();
     this.canvas.remove();

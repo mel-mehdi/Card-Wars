@@ -98,12 +98,13 @@ export class BattleScreen {
       const next = foeOf(b.active), out = b.players[next].deck.length === 0;
       b.endTurn();
       this.show();
-      if (out) await this.deckOut(next);
       this.board?.focus(null);
+      if (out) await this.deckOut(next);
       if (b.winner === null) await this.banner(this.turnText);
     }
     if (!this.alive) return;
     this.refresh();
+    this.rest?.();
     sfx(b.winner === 0 ? 'win' : 'lose');
     this.board?.focus(null);
     this.board?.finale(b.winner === 0);
@@ -512,16 +513,27 @@ export class BattleScreen {
     await this.sleep(ms);
   }
   /** Turns engine events into animations. */
+  /** Runs what a spell did, which waits until its card has been seen. */
+  private rest: (() => void) | null = null;
   private show(): void {
-    const b = this.battle, sounds = new Set<string>(), stack = new Map<string, number>();
-    const events = b.events.splice(0) as GameEvent[];
+    this.rest?.();
+    const events = this.battle.events.splice(0) as GameEvent[];
     if (this.online?.host) this.online.share(events);
+    const at = this.board && !calm.matches ? events.findIndex((e) => e.t === 'spell') : -1;
+    if (at < 0 || at === events.length - 1) { this.playEvents(events, false); this.board?.sync(); this.refresh(); return; }
+    this.playEvents(events.slice(0, at + 1), false);
+    const run = () => { if (this.rest !== run) return; clearTimeout(id); this.rest = null; if (!this.alive) return; this.playEvents(events.slice(at + 1), true); this.board?.sync(); this.refresh(); }, id = setTimeout(run, 1120);
+    this.rest = run; this.refresh();
+  }
+  /** Shows events. `magic` is true for what a spell does. */
+  private playEvents(events: GameEvent[], magic: boolean): void {
+    const b = this.battle, sounds = new Set<string>(), stack = new Map<string, number>();
     for (const e of events) {
       if (this.online && 'side' in e && e.side === 1) this.announce(e);
       const key = 'lane' in e ? `${e.side}${e.lane}` : `h${e.side}`, delay = (stack.get(key) ?? 0) * 230;
       const text = (s: string, color: string, size?: number) => { stack.set(key, (stack.get(key) ?? 0) + 1); this.float(s, () => ('lane' in e ? this.tileCentre(e.side, e.lane) : this.heroCentre(e.side)), color, delay, size); };
       switch (e.t) {
-        case 'damage': this.hurt(e.n, () => this.tileCentre(e.side, e.lane), delay); stack.set(key, (stack.get(key) ?? 0) + 1); if (this.board) this.board.react(e.side, e.lane, 'hit'); else this.animate(e.side, e.lane, 'shake', 320); break;
+        case 'damage': this.hurt(e.n, () => this.tileCentre(e.side, e.lane), delay); stack.set(key, (stack.get(key) ?? 0) + 1); if (this.board) this.board.react(e.side, e.lane, magic ? 'burn' : 'hit'); else this.animate(e.side, e.lane, 'shake', 320); break;
         case 'heal': text(`+${e.n}`, '#8df07f'); this.board?.react(e.side, e.lane, 'heal'); break;
         case 'hero': text(e.n > 0 ? `-${e.n}` : `+${-e.n}`, e.n > 0 ? '#ff6b5e' : '#8df07f', 40); if (e.n > 0) { sounds.add('hit'); this.board?.wound(e.side); } break;
         case 'buff': case 'debuff': text(`${e.n! > 0 ? '+' : ''}${e.n} ${e.text}`, e.t === 'buff' ? '#ffe34d' : '#d9a5ff', 22); if (e.lane !== undefined && e.lane >= 0) this.board?.react(e.side, e.lane, e.t); break;
@@ -531,12 +543,10 @@ export class BattleScreen {
         case 'mp': text(`${e.n > 0 ? '+' : ''}${e.n} magic`, '#d9a5ff', 24); break;
         case 'leader': text(b.players[e.side].leader.name + '!', '#ffe34d'); if (e.side === 1) this.board?.mood('rare'); sounds.add('spell'); break;
         case 'spell': if (this.board && !calm.matches) { this.board.cast(e.card, e.side); if (e.side === 1) this.board.mood('rare'); } else this.reveal(e.card); sounds.add('spell'); break;
-        case 'death': if (e.card) { if (!this.board) this.ghost(e.card, e.side, e.lane); if (e.card.type === 'creature') sounds.add('death'); } break;
+        case 'death': if (e.card) { if (!this.board) this.ghost(e.card, e.side, e.lane); if (e.card.type === 'creature') { sounds.add('death'); this.board?.scorch(e.side, e.lane); } } break;
       }
     }
     sounds.forEach((s) => sfx(s));
-    this.board?.sync();
-    this.refresh();
   }
   /** Says in words what the other player just did. */
   private announce(e: GameEvent): void {

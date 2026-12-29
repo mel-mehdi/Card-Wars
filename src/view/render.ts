@@ -1,5 +1,5 @@
 import {
-  DepthTexture, GLSL3, HalfFloatType, LinearFilter, Matrix4, Mesh, NoBlending, OrthographicCamera, PCFShadowMap, PlaneGeometry, RawShaderMaterial, RGFormat, Scene, Vector2, WebGLRenderer, WebGLRenderTarget,
+  Color, DepthTexture, GLSL3, HalfFloatType, LinearFilter, Matrix4, Mesh, NoBlending, OrthographicCamera, PCFShadowMap, PlaneGeometry, RawShaderMaterial, RGFormat, Scene, Vector2, WebGLRenderer, WebGLRenderTarget,
   type IUniform, type PerspectiveCamera, type Texture,
 } from 'three';
 import { dpr } from './assets';
@@ -45,11 +45,13 @@ const BLUR = `${HEAD}
 uniform vec2 dir;
 void main(){ vec3 c = texture(map, uv).rgb * .227; vec2 a = dir * texel * 1.385, b = dir * texel * 3.231; c += (texture(map, uv + a).rgb + texture(map, uv - a).rgb) * .316 + (texture(map, uv + b).rgb + texture(map, uv - b).rgb) * .0703; color = vec4(c, 1.); }`;
 const FINISH = `${HEAD}
-uniform sampler2D shade, glow1, glow2; uniform float ao, bloom, vignette;
+uniform sampler2D shade, glow1, glow2; uniform float ao, bloom, vignette, mood; uniform vec3 hue;
 void main(){
   vec3 c = texture(map, uv).rgb;
   if (ao > 0.) c *= mix(vec3(1.), mix(vec3(.34, .26, .44), vec3(1.), texture(shade, uv).r), ao);
   if (bloom > 0.) c += (texture(glow1, uv).rgb * .55 + texture(glow2, uv).rgb * .6) * bloom;
+  // A strong spell fills the room with its own light; what shines by itself stays bright.
+  if (mood > 0.) { float l = dot(c, vec3(.3, .55, .15)); c = mix(c, hue * (l * 1.25 + .01) + c * .16, mood * (1. - .55 * smoothstep(.75, 1.6, max(c.r, max(c.g, c.b))))); }
   vec3 over = max(c - .82, 0.); c = min(c, .82) + .18 * (1. - exp(-over / .3));
   c = max(vec3(0.), mix(vec3(dot(c, vec3(.2126, .7152, .0722))), c, 1.08));
   vec2 e = (uv - .5) * 1.25; c *= 1. - vignette * smoothstep(.25, 1.05, dot(e, e) * 1.5);
@@ -77,6 +79,7 @@ export class Pipeline {
     this.gl.shadowMap.enabled = true;
     this.gl.shadowMap.type = PCFShadowMap;
     this.gl.info.autoReset = false;
+    this.gl.shadowMap.autoUpdate = false;
     this.quad.frustumCulled = false; this.stage.add(this.quad);
     this.timer = { ext: this.gl.getContext().getExtension('EXT_disjoint_timer_query_webgl2') as never, open: [], seen: [], skip: 50 };
   }
@@ -113,6 +116,9 @@ export class Pipeline {
     gl.info.reset();
     this.clock(true);
     HALF_HEIGHT.value = main.height / 2;
+    // Shadows follow every second frame where the graphics chip is weak; the eye does not notice.
+    this.beat++; if (this.tier === 2 || scene !== this.drawn || this.beat % 2) gl.shadowMap.needsUpdate = true;
+    this.drawn = scene;
     gl.setRenderTarget(main); gl.render(scene, camera);
     if (this.half.length) {
       const [a, b] = this.half;
@@ -125,10 +131,13 @@ export class Pipeline {
       this.pass('blur', BLUR, a.texture, b, { dir: x }); this.pass('blur', BLUR, b.texture, a, { dir: y });
       this.pass('blur', BLUR, a.texture, c, { dir: x }); this.pass('blur', BLUR, c.texture, d, { dir: y }); this.pass('blur', BLUR, d.texture, c, { dir: x }); this.pass('blur', BLUR, c.texture, d, { dir: y });
     }
-    this.pass('finish', FINISH, main.texture, null, { shade: this.half[0]?.texture ?? null, glow1: this.glow[0]?.texture ?? null, glow2: this.glow[3]?.texture ?? null, ao: this.half.length ? 0.85 : 0, bloom: this.glow.length ? 1 : 0, vignette });
+    this.pass('finish', FINISH, main.texture, null, { shade: this.half[0]?.texture ?? null, glow1: this.glow[0]?.texture ?? null, glow2: this.glow[3]?.texture ?? null, ao: this.half.length ? 0.85 : 0, bloom: this.glow.length ? 1 : 0, vignette, mood: this.mood, hue: this.hue });
     if (front) { gl.autoClear = false; gl.clearDepth(); gl.render(front.scene, front.camera); gl.autoClear = true; }
     this.clock(false);
   }
+  /** Coloured light over the whole picture, 0 to 1. */
+  mood = 0; readonly hue = new Color('#ff5a2a');
+  private beat = 0; private drawn: Scene | null = null;
   private inverse: Matrix4 | null = null;
   /** Graphics time of a few recent frames in milliseconds, where the browser reveals it. */
   get cost(): number { const s = [...this.timer.seen].sort((a, b) => a - b); return s.length ? s[s.length >> 1] : 0; }

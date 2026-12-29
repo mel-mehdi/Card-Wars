@@ -107,6 +107,14 @@ export class Effects {
   }
   heal(at: Vector3): void { this.stamp(at, 'glow', '#7dff8c', 5, 9, 0.6, { alpha: 0.6 }); this.spray(at.clone().setY(GROUND + 1), { pic: 'cross', n: 10, colors: ['#8df07f', '#e9ffd9'], speed: 3, up: 10, size: 1.1, life: 0.9, fall: -3, bright: 1.7, jitter: 2 }); this.light(at, '#7dff8c', 1.3, 0.6); }
   power(at: Vector3, up: boolean): void { const color = up ? '#ffe34d' : '#c48bff'; this.stamp(at.clone().setY(GROUND + (up ? 1 : 7)), 'ring', color, 7, 5, 0.6, { flat: true, up: up ? 14 : -11, drag: 0, bright: 1.8 }); this.spray(at.clone().setY(GROUND + (up ? 0.6 : 7)), { pic: 'sparks', n: 9, color, speed: 3, up: up ? 12 : -8, size: 1, life: 0.7, fall: 0, bright: 1.7, jitter: 1.6 }); }
+  /** Tongues of fire around a creature. */
+  flames(at: Vector3, big: number): void {
+    const g = at.clone().setY(GROUND + 0.6);
+    for (let i = 0; i < 6; i++) this.after(i * 0.07, () => { this.spray(g, { pic: 'flames', n: 5, colors: ['#ffffff', '#ffd27a'], speed: 2.4, up: 9, size: 2.6 * big, to: 0.4, tall: 1.5, life: 0.62, fall: -9, drag: 2, glow: 0.7, jitter: 2.6, spin: 0.4, bright: 1.7 }); this.spray(g, { pic: 'sparks', n: 2, colors: ['#ff8a2a', '#ffd23f'], speed: 5, up: 13, size: 0.9, life: 0.9, fall: -2, bright: 2.2, jitter: 2 }); });
+    this.stamp(g, 'glow', '#ff5a1f', 6 * big, 11 * big, 0.7, { flat: true, bright: 1.8 }); this.light(at, '#ff7a30', 3, 0.8);
+  }
+  /** Ink thrown up where a creature is destroyed. */
+  ink(at: Vector3): void { this.spray(at.clone().setY(GROUND + 1), { pic: 'blob', n: 12, colors: ['#0d0a12', '#1c1626'], speed: 11, up: 8, size: 1.1, to: 0.4, life: 0.55, fall: 26, drag: 1, glow: 0, spin: 6 }); }
   /** A creature leaves the table. */
   vanish(at: Vector3, color: string, height: number, building: boolean): void {
     const mid = at.clone().setY(GROUND + height * 0.45);

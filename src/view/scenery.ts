@@ -1,7 +1,9 @@
-import { BufferAttribute, BufferGeometry, Color, DoubleSide, IcosahedronGeometry, InstancedMesh, LatheGeometry, Matrix4, Mesh, MeshLambertMaterial, Quaternion, Raycaster, Vector2, Vector3, type Intersection, type Material, type MeshStandardMaterial, type Object3D, type Scene, type Texture } from 'three';
-import { sway } from './look';
+import { BufferAttribute, BufferGeometry, Color, CylinderGeometry, DoubleSide, IcosahedronGeometry, InstancedBufferAttribute, InstancedMesh, LatheGeometry, Matrix4, Mesh, MeshLambertMaterial, Quaternion, Raycaster, Vector2, Vector3, type Intersection, type Material, type MeshStandardMaterial, type Object3D, type Scene, type Texture } from 'three';
+import type { Land } from '../engine/types';
+import { GROUND, HALF_LANE, LANE_Z } from './kit3d';
+import { sway, TIME } from './look';
 
-type Shape = 'tuft' | 'reed' | 'flower' | 'rock' | 'crystal' | 'drop' | 'mushroom';
+type Shape = 'corn' | 'tree' | 'cotton' | 'tuft' | 'reed' | 'flower' | 'rock' | 'crystal' | 'drop' | 'mushroom';
 interface Crop { shape: Shape; n: number; size: [number, number]; colors?: string[]; tint?: number; groups: number; spread: number; glow?: number; on: (h: number, s: number, l: number) => boolean }
 const GRASS = (h: number, s: number, l: number): boolean => h > 0.17 && h < 0.42 && s > 0.18 && l > 0.08;
 const ANY = (): boolean => true;
@@ -46,6 +48,28 @@ function shape(kind: Shape): BufferGeometry {
   const m = new Mould(), at = new Matrix4(), lathe = (points: [number, number][], sides = 12) => new LatheGeometry(points.map(([x, y]) => new Vector2(x, y)), sides);
   if (kind === 'tuft') blades(m, 7, 0.17, 0.42);
   if (kind === 'reed') blades(m, 9, 0.075, 0.55);
+  if (kind === 'corn') {
+    // A stalk with long leaves on both sides and a plume of grain at the top.
+    const up = new Vector3(0, 1, 0), r = dice(7), leaf = (y: number, a: number, long: number, wide: number, rise: number) => {
+      const dx = Math.cos(a), dz = Math.sin(a), p = (t: number, side: number): [number, number, number] => { const out = long * t, w = wide * Math.sin(Math.PI * Math.min(1, 0.12 + t * 0.95)) * side; return [dx * out - dz * w, y + rise * Math.sin(t * 2.3) * long, dz * out + dx * w]; };
+      for (let k = 0; k < 3; k++) { const a0 = k / 3, b0 = (k + 1) / 3, s0 = grey(0.7 + a0 * 0.35), s1 = grey(0.7 + b0 * 0.35); m.corner(...p(a0, -1), up, s0); m.corner(...p(a0, 1), up, s0); m.corner(...p(b0, -1), up, s1); m.corner(...p(a0, 1), up, s0); m.corner(...p(b0, 1), up, s1); m.corner(...p(b0, -1), up, s1); }
+    };
+    m.add(new CylinderGeometry(0.014, 0.022, 0.9, 5).translate(0, 0.45, 0), at.identity(), (y) => grey(0.6 + y * 0.4));
+    for (let i = 0; i < 7; i++) leaf(0.1 + i * 0.09, i * 2.5 + r() * 0.5, 0.3 - i * 0.018, 0.034, 0.75);
+    for (let i = 0; i < 11; i++) { const y = 0.68 + (i / 11) * 0.3, a = i * 2.4, w = 0.05 * (1 - i / 14); m.add(new IcosahedronGeometry(0.036, 0), at.makeTranslation(Math.cos(a) * w, y, Math.sin(a) * w), () => grey(1.12)); }
+  }
+  if (kind === 'tree') {
+    const branch = (from: Vector3, dir: Vector3, long: number, thick: number, depth: number, r: () => number): void => {
+      const to = from.clone().addScaledVector(dir, long), turn = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), dir);
+      m.add(new CylinderGeometry(thick * 0.6, thick, long, 5), at.compose(from.clone().lerp(to, 0.5), turn, new Vector3(1, 1, 1)), (y) => grey(0.6 + y * 0.5));
+      if (depth) for (let i = 0; i < 3; i++) { const a = r() * 6.28; branch(from.clone().lerp(to, 0.55 + i * 0.22), dir.clone().add(new Vector3(Math.cos(a) * 0.85, 0.25, Math.sin(a) * 0.85)).normalize(), long * 0.52, thick * 0.55, depth - 1, r); }
+    };
+    branch(new Vector3(), new Vector3(0.08, 1, 0).normalize(), 0.52, 0.045, 2, dice(19));
+  }
+  if (kind === 'cotton') {
+    m.add(new CylinderGeometry(0.02, 0.03, 0.7, 5).translate(0, 0.35, 0), at.identity(), () => new Color('#8d7a63'));
+    for (const [x, y, z, s] of [[0, 0.84, 0, 0.17], [0.17, 0.62, 0.06, 0.13], [-0.13, 0.56, 0.12, 0.12], [-0.03, 0.48, -0.17, 0.11]]) m.add(new IcosahedronGeometry(s, 1), at.makeTranslation(x, y, z), (h) => grey(0.86 + h * 0.2));
+  }
   if (kind === 'flower') {
     blades(m, 3, 0.1, 0.3, 0.5);
     const green = new Color('#6fae3c'), face = new Vector3(0.35, 0.94, 0).normalize(), turn = new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), face), c = new Vector3(0.05, 0.9, 0);
@@ -116,4 +140,47 @@ export function dressPlace(scene: Scene, room: Object3D, place: string): void {
     mesh.receiveShadow = true; mesh.frustumCulled = false;
     scene.add(mesh);
   }
+}
+
+/** What grows on each kind of landscape: tall and bright, as the cards call it up in the show. */
+const FIELDS: Record<string, { shape: Shape; n: number; size: [number, number]; colors: string[]; glow: number; edge: boolean }[]> = {
+  Corn: [{ shape: 'corn', n: 26, size: [2.7, 4.7], colors: ['#ffe936', '#f4d92a', '#fff26b'], glow: 0.42, edge: true }],
+  Plains: [{ shape: 'tuft', n: 34, size: [0.7, 1.5], colors: ['#4aa8ff', '#6cc4ff', '#3d8fe6'], glow: 0.35, edge: false }],
+  Swamp: [{ shape: 'tree', n: 3, size: [3.2, 5], colors: ['#5b4431', '#4a3a2c'], glow: 0.05, edge: true }, { shape: 'reed', n: 16, size: [0.9, 1.9], colors: ['#8a9a3f', '#6d8245'], glow: 0.2, edge: false }],
+  Cotton: [{ shape: 'cotton', n: 13, size: [1.3, 2.4], colors: ['#ffffff', '#ffe6f2'], glow: 0.22, edge: true }],
+  Sand: [{ shape: 'reed', n: 13, size: [0.8, 1.7], colors: ['#d9a552', '#c4873f'], glow: 0.15, edge: false }],
+};
+/** The fields on the board. They stand ready, or sprout from the ground when told to. */
+export class Fields {
+  private births: InstancedBufferAttribute[] = [];
+  constructor(scene: Object3D, lands: Land[][]) {
+    const roll = dice(4242), up = new Vector3(0, 1, 0), all = new Map<string, { spots: { m: Matrix4; c: Color; wait: number }[]; crop: (typeof FIELDS)[string][number] }>();
+    lands.forEach((lanes, side) => lanes.forEach((land, lane) => (FIELDS[land] ?? []).forEach((crop, i) => {
+      const key = `${land}${i}`, { spots } = all.get(key) ?? all.set(key, { spots: [], crop }).get(key)!;
+      for (let made = 0, tries = 0; made < crop.n && tries < 400; tries++) {
+        // Tall things keep to the borders, so they frame the creatures and never hide them.
+        const x = 1 + roll() * 21.2, rim = HALF_LANE - 0.9, z = crop.edge ? (roll() < 0.5 ? -1 : 1) * (rim + 0.25 - roll() ** 1.6 * 1.3) : (roll() * 2 - 1) * rim, size = crop.size[0] + roll() * (crop.size[1] - crop.size[0]);
+        if (Math.hypot((x - 6.4) * 0.8, z) < 3 || Math.hypot(x - 17.6, z) < 3.9) continue;
+        made++;
+        spots.push({ m: new Matrix4().compose(new Vector3((side ? -1 : 1) * x, GROUND - 0.12, LANE_Z[lane] + z), new Quaternion().setFromAxisAngle(up, roll() * 6.28), new Vector3(size, size, size)), c: new Color(crop.colors[Math.floor(roll() * crop.colors.length)]), wait: x * 0.035 + roll() * 0.35 });
+      }
+    })));
+    for (const { spots, crop } of all.values()) {
+      const leafy = crop.shape !== 'tree' && crop.shape !== 'cotton', material = new MeshLambertMaterial({ vertexColors: true, side: leafy ? DoubleSide : 0 });
+      sway(material, crop.shape === 'tree' ? 0.03 : 0.16, 'y');
+      const bend = material.onBeforeCompile, geometry = shape(crop.shape), born = new InstancedBufferAttribute(new Float32Array(spots.length).fill(-99), 1), wait = new InstancedBufferAttribute(Float32Array.from(spots, (s) => s.wait), 1);
+      geometry.setAttribute('born', born); geometry.setAttribute('wait', wait); this.births.push(born);
+      material.onBeforeCompile = (p, r) => {
+        bend.call(material, p, r);
+        p.vertexShader = p.vertexShader.replace('#include <common>', '#include <common>\nattribute float born, wait;').replace('#include <project_vertex>', 'float age_ = clamp((uTime - born - wait) / .6, 0., 1.), k_ = age_ - 1.; transformed *= vec3(age_, 1. + k_ * k_ * (2.7 * k_ + 1.7), age_);\n#include <project_vertex>');
+        p.fragmentShader = p.fragmentShader.replace('#include <emissivemap_fragment>', `totalEmissiveRadiance += diffuseColor.rgb * ${crop.glow.toFixed(2)};`);
+      };
+      material.customProgramCacheKey = () => `field${crop.glow}${crop.shape === 'tree'}`;
+      const mesh = new InstancedMesh(geometry, material, spots.length);
+      spots.forEach((s, i) => { mesh.setMatrixAt(i, s.m); mesh.setColorAt(i, s.c); });
+      mesh.castShadow = crop.shape === 'corn' || crop.shape === 'tree'; mesh.receiveShadow = true; mesh.frustumCulled = false; scene.add(mesh);
+    }
+  }
+  /** Everything sprouts again, starting after `delay` seconds. */
+  grow(delay: number): void { for (const b of this.births) { (b.array as Float32Array).fill(TIME.value + delay); b.needsUpdate = true; } }
 }

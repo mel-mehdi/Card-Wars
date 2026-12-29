@@ -44,10 +44,12 @@ Every page and duel opens in 3D. **Settings > 3D graphics**, or the **3D** butto
 ### How the 3D graphics work
 
 - **Picture** (`render.ts`): the scene is drawn with multisampled edges, then gets ambient occlusion, a glow for bright effects and a gentle colour finish. It measures the graphics time of each frame and lowers its own quality step by step when a device needs more than 14.5 ms.
-- **Light and materials** (`look.ts`): each place has its own sun, lamp or moon with real soft shadows. Creatures and heroes are shaded like cel drawings, rooms like painted wood and stone; water, plants, hit flashes and dissolving are small additions to those materials.
-- **Movement** (`motion.ts`): the original creature models only contain an idle and an entrance clip. Attacks, hits, blocks, floops, victory and defeat are made by turning the model's own bones on top of the idle clip. A creature's build (punch, swing, pounce, dive, lash, squash, stomp or cast) is read from its skeleton and card, with variants within each. Heroes use their original clips, blink and change faces.
+- **Light and materials** (`look.ts`): each place has its own sun, lamp or moon with real soft shadows. Creatures and heroes are shaded like cel drawings, rooms like painted wood and stone. As in the TV episode, creatures and buildings are projections: lit from inside, slightly see-through and brightest at their edges. Water, plants, hit flashes and dissolving are small additions to those materials.
+- **Movement** (`motion.ts`): the original creature models only contain an idle and an entrance clip. Attacks, hits, blocks, floops, victory and defeat are made by turning the model's own bones on top of the idle clip. A creature's build (punch, swing, pounce, dive, lash, squash, stomp or cast) is read from its skeleton and card, with variants within each. Heroes use their original clips, blink, change faces and hold up their cards.
 - **Effects** (`effects.ts`): one draw call for all particles, using the original effect pictures in `public/models/fx.webp`; also the dust, petals, snow or fireflies of a place.
-- **Surroundings** (`scenery.ts`): instanced grass, flowers, stones and crystals planted on the floor of each room.
+- **Surroundings** (`scenery.ts`): instanced grass, flowers, stones and crystals planted on the floor of each room, and the corn, grass, bare trees and cotton that sprout on the landscapes when a duel starts.
+- **Table** (`tabletop.ts`): played cards beside their lanes, both decks (their height follows the cards left), the opponent's hand and the ink burst where a creature fell.
+- **Camera** (`board3d.ts`): strong hits and ring fights are shown from the ground with the opponent behind them. Spells light the whole room in their colour, and the winner gets turning rainbow beams.
 - **Cards** (`hand3d.ts`): the hand as solid cards that are dealt, tilt towards the cursor, lean while dragged and fly to their lane.
 
 With "reduce motion" set in the operating system, all of this movement is off.
