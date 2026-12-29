@@ -1,6 +1,6 @@
 import { Battle, foeOf } from '../engine/battle';
 import { chooseAction, MAX_MOVES } from '../engine/ai';
-import type { Action, Card, CardDef, Creature, GameEvent, LeaderDef, Pick, QuestDef, RingResult, Side } from '../engine/types';
+import type { Action, Card, CardDef, Creature, GameEvent, Land, LeaderDef, Pick, QuestDef, RingResult, Side } from '../engine/types';
 import type { Profile } from '../meta/save';
 import type { OnlineDuel } from '../net/session';
 import { checkAction, isRing } from '../net/wire';
@@ -357,7 +357,15 @@ export class BattleScreen {
     for (const side of [0, 1] as Side[]) { const lane = this.L.tiles[side].findIndex((r) => inside(r, x, y)); if (lane >= 0) return { side, lane }; }
     return null;
   }
-  private select(s: Selection | null): void { if (this.targeting) return; this.selection = s; sfx('tap'); this.refresh(); }
+  private select(s: Selection | null): void {
+    if (this.targeting) return;
+    this.selection = s; sfx('tap'); this.refresh();
+    const card = s?.kind === 'hand' && this.ready ? this.card(s.uid) : undefined;
+    if (card && !this.battle.playableLanes(0, card).length) toast(this.whyNot(card) + (this.homeless(card) ? ' You can change your lanes on the Deck page.' : ''));
+  }
+  private fits(card: Card, land: Land): boolean { return card.def.faction === 'Universal' || card.def.faction === land; }
+  /** True when none of our lanes has the landscape the card needs. */
+  private homeless(card: Card): boolean { return card.def.type !== 'spell' && !this.battle.players[0].lanes.some((l) => this.fits(card, l.land)); }
   private cancel(): void { this.targeting = null; this.selection = null; this.refresh(); }
 
   private tapTile(side: Side, lane: number): void {
@@ -380,6 +388,8 @@ export class BattleScreen {
     if (p.blocked[card.def.type]) return `Your opponent blocked ${card.def.type}s this turn.`;
     if (card.def.type === 'spell') return `${card.def.name} would have no effect right now.`;
     if (lane !== undefined && p.lanes[lane].disabled) return 'That lane is blocked this turn.';
+    if (this.homeless(card)) return `${card.def.name} only fits on ${LAND_NAME[card.def.faction]}, and none of your lanes is one.`;
+    if (lane === undefined || this.fits(card, p.lanes[lane].land)) return `Your opponent keeps ${card.def.name} out of ${lane === undefined ? 'your lanes' : 'that lane'} right now.`;
     return `${card.def.name} needs a ${LAND_NAME[card.def.faction]} landscape.`;
   }
   private play(card: Card, lane: number): void {
@@ -434,11 +444,11 @@ export class BattleScreen {
       actions.push(h('button', { class: 'btn grey', onclick: () => this.cancel() }, 'Cancel'));
     } else if (s?.kind === 'hand' && this.card(s.uid)) {
       const c = this.card(s.uid)!, d = c.def, lanes = b.playableLanes(0, c), cost = b.cost(0, d);
+      if (this.ready && !lanes.length) kids.push(h('p', { class: 'note first' }, this.whyNot(c)));
       kids.push(info(thumb(d), d.name, `${LAND_NAME[d.faction]} ${d.type}, ${cost} magic${d.type === 'creature' ? `, floop ${d.floop}` : ''}`, d.desc));
       if (this.ready) {
         if (d.type === 'spell') actions.push(h('button', { class: 'btn purple', disabled: !lanes.length, onclick: () => this.play(c, 0) }, `Cast (${cost})`));
-        if (!lanes.length) kids.push(h('p', { class: 'note' }, this.whyNot(c)));
-        else if (d.type !== 'spell') kids.push(h('p', { class: 'note ok' }, 'Tap or drag to a glowing lane.'));
+        if (lanes.length && d.type !== 'spell') kids.push(h('p', { class: 'note ok' }, 'Tap or drag to a glowing lane.'));
       }
     } else if (s?.kind === 'lane') {
       const l = b.players[s.side].lanes[s.lane], c = l.creature, x = l.building;

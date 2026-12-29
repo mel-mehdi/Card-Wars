@@ -53,7 +53,7 @@ export class Hand3D {
       fragmentShader: `uniform sampler2D map; uniform float dim, white, alpha; uniform vec3 tint; varying vec2 vUv; varying vec3 vN;
         void main(){ vec4 c = texture2D(map, vUv, -.8); if (c.a < .01) discard; vec3 n = normalize(vN); float light = .93 + .42 * dot(n - vec3(0., 0., 1.), normalize(vec3(-.5, .7, .4)));
           float band = (vUv.x * .8 + vUv.y * .6) - .7 - n.x * 2.6 + n.y * 1.7; float gloss = exp(-band * band * 26.) * .15 * smoothstep(.012, .09, length(n.xy)) + exp(-pow(band - .23, 2.) * 160.) * .08 * smoothstep(.012, .09, length(n.xy));
-          vec3 k = c.rgb * light + gloss * vec3(1., .97, .88); k = mix(k, k * vec3(.4, .36, .5), dim); k = mix(k, tint, white); gl_FragColor = vec4(k, c.a * alpha);
+          vec3 k = c.rgb * light + gloss * vec3(1., .97, .88); k = mix(k, (dot(k, vec3(.3, .59, .11)) * .75 + k * .25) * vec3(.2, .18, .25), dim); k = mix(k, tint, white); gl_FragColor = vec4(k, c.a * alpha);
         #include <colorspace_fragment>
         }`,
     });

@@ -32,5 +32,5 @@ export function toast(text: string): void {
   if (!el) { el = h('div', { class: 'toast', role: 'status' }); document.body.append(el); }
   el.textContent = text; el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => el.classList.remove('show'), 2200);
+  toastTimer = window.setTimeout(() => el.classList.remove('show'), Math.max(2200, text.length * 45));
 }
