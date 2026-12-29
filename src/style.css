@@ -93,7 +93,7 @@ option { background: #fffaf0; color: var(--ink); }
 .chest { display: grid; justify-items: center; gap: 8px; text-align: center; } .chest p { max-width: 34ch; }
 .recipes { grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); } .recipe { display: flex; gap: 12px; } .recipe > div { display: grid; gap: 6px; align-content: start; min-width: 0; }
 .recipe ul { padding: 0; list-style: none; font-size: .88rem; } .met { color: #2b6b20; } .unmet { color: #9c2a1d; }
-.settings { display: grid; gap: 14px; justify-items: start; max-width: 560px; }
+.settings { display: grid; gap: 14px; justify-items: start; max-width: 560px; } .settings .credit { font-weight: 700; }
 .toggle { display: flex; gap: 12px; align-items: flex-start; } .toggle input { width: 24px; height: 24px; accent-color: var(--green); flex: none; }
 
 .online { display: grid; gap: 14px; max-width: 560px; } .title { font-size: 1.7rem; }
