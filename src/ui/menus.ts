@@ -5,9 +5,10 @@ import { ICON, LAND_NAME, TINT, type Assets } from '../view/assets';
 import { audio, sfx } from '../view/sound';
 import type { ChestKind, Pin, Stage3D, Turntable, View } from '../view/stage3d';
 import { dialog, h, toast } from './dom';
+import { OnlinePage } from './online';
 
 const LANDS: Land[] = ['Corn', 'Plains', 'Swamp', 'Cotton', 'Sand'];
-const TABS = { map: 'Map', deck: 'Deck', shop: 'Shop', forge: 'Forge', settings: 'Settings' } as const;
+const TABS = { map: 'Map', online: 'Online', deck: 'Deck', shop: 'Shop', forge: 'Forge', settings: 'Settings' } as const;
 type Tab = keyof typeof TABS;
 
 export class Menus {
@@ -19,10 +20,15 @@ export class Menus {
   private starting = false; private awake = false; private failed = false;
   private slot = h('div'); private pins: Pin[] = [];
   private featured = ''; private opening = false;
-  constructor(private art: Assets, private profile: Profile, private fight: (q: QuestDef) => void, private changeFiles: () => void) {}
+  readonly war: OnlinePage;
+  constructor(private art: Assets, private profile: Profile, private fight: (q: QuestDef) => void, private changeFiles: () => void) {
+    this.war = new OnlinePage(art, profile);
+    this.war.redraw = () => { if (this.awake && this.tab === 'online') this.render(); };
+  }
 
   render(tab: Tab = this.tab): void {
     const scroller = () => this.root.querySelector('.pane') ?? this.root.querySelector('main'), keep = tab === this.tab ? scroller()?.scrollTop ?? 0 : 0, { solid } = this;
+    if (this.tab === 'online' && tab !== 'online' && this.war.stop()) toast('You stopped waiting for an opponent.');
     this.tab = tab; this.awake = true;
     const s = this.profile.save;
     const purse = (icon: string, n: number, name: string) => h('span', { class: 'purse', title: name }, this.art.spriteEl(icon, 24), h('b', {}, n.toLocaleString()), h('span', { class: 'sr' }, name));
@@ -75,6 +81,7 @@ export class Menus {
       const r = p.data.recipes.find((x) => x.card === this.featured && p.recipeOpen(x));
       return { page: 'forge', card: r ? card(r.card) ?? null : null, parts: r ? r.parts.flatMap(([id, n]) => (n && card(id)) || []) : [] };
     }
+    if (this.tab === 'online') return { page: 'online', leader: p.deck.leader, rival: this.war.rival };
     return this.tab === 'shop' ? { page: 'shop' } : { page: 'settings', leader: p.deck.leader };
   }
   private async showStage(): Promise<void> {
@@ -115,6 +122,8 @@ export class Menus {
     }).catch(() => undefined);
     return box;
   }
+
+  private online(): Node[] { return this.solid ? this.war.render() : [h('div', { class: 'online' }, ...this.war.render())]; }
 
   // ---- campaign ----
   private map(): Node[] {

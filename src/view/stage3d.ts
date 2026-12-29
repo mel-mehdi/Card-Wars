@@ -13,7 +13,8 @@ export type View =
   | { page: 'deck'; leader: string; lands: Land[]; cast: (CardDef | null)[] }
   | { page: 'shop' }
   | { page: 'forge'; card: CardDef | null; parts: CardDef[] }
-  | { page: 'settings'; leader: string };
+  | { page: 'settings'; leader: string }
+  | { page: 'online'; leader: string; rival: string | null };
 type Page = View['page'];
 interface Token { pin: Pin; group: Group; coin: Group; look: string; at: Vector3; stand: Object3D; size: number }
 interface Diorama { scene: Scene; mixers: AnimationMixer[]; points: Vector3[]; dir: Vector3; low: number; leader?: string; ready: Promise<void> }
@@ -72,13 +73,14 @@ export class Stage3D {
     this.page = view.page;
     if (slot !== this.slot) { this.slot = slot; this.listen(slot); }
     let set = this.sets.get(view.page);
-    if (set && view.page === 'settings' && set.leader !== view.leader) { dispose(set.scene); this.sets.delete('settings'); set = undefined; }
+    const seats = view.page === 'settings' ? view.leader : view.page === 'online' ? `${view.leader} ${view.rival}` : undefined;
+    if (set && set.leader !== seats) { dispose(set.scene); this.sets.delete(view.page); set = undefined; }
     if (!set) {
       const scene = new Scene();
       scene.background = new Color('#33223d');
       set = { scene, mixers: [], points: [], dir: v(1, 0.4, 0), low: 0.35, ready: Promise.resolve() };
       this.sets.set(view.page, set);
-      if (view.page === 'settings') set.leader = view.leader;
+      set.leader = seats;
       set.ready = this.build(view, set);
     }
     if (changed) { this.turn = 0; this.resize(true); }
@@ -91,7 +93,7 @@ export class Stage3D {
     this.run();
   }
   private async build(view: View, set: Diorama): Promise<void> {
-    const { scene } = set, room = this.lib.index?.arenas.TreeFort ?? [];
+    const { scene } = set, room = this.lib.index?.arenas[view.page === 'online' ? 'Cave' : 'TreeFort'] ?? [];
     if (view.page === 'map') { await this.map(set, view.pins); return; }
     const [table] = await Promise.all([this.lib.place(scene, room[1]), this.lib.place(scene, room[0])]);
     if (!table) scene.add(woodTable());
@@ -109,6 +111,17 @@ export class Stage3D {
       set.points = [v(14, TABLE - 1, 17), v(14, TABLE - 1, -17), v(-10, 21, 12), v(-10, 21, -12)];
       set.dir = v(1, 0.42, 0);
       await this.prop('p_forge', v(6, TABLE, 0), 19, set);
+    }
+    if (view.page === 'online') {
+      // Our hero waits at the table; the other chair stays empty until there is a rival.
+      set.points = [v(80, -26, 0), v(-80, -26, 0), v(80, 26, 0), v(-80, 26, 0)];
+      set.dir = v(0.25, 0.32, -1);
+      const people = await Promise.all([
+        seatLeader(this.lib, scene, view.leader, room[2], true),
+        view.rival ? seatLeader(this.lib, scene, view.rival, room[2]) : this.lib.place(scene, room[2], (o) => { o.position.set(-67, -55, 0); o.rotation.y = Math.PI / 2; }).then(() => null),
+        this.lib.place(scene, 'a_board', (o) => { o.rotation.y = Math.PI; }),
+      ]);
+      for (const p of people.slice(0, 2)) if (p) this.idle(p.object, p.model.clips, set);
     }
     if (view.page === 'settings') {
       set.points = [v(86, -26, 0), v(-86, -26, 0), v(86, 24, 0), v(-86, 24, 0)];

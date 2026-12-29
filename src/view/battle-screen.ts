@@ -2,6 +2,8 @@ import { Battle, foeOf } from '../engine/battle';
 import { chooseAction, MAX_MOVES } from '../engine/ai';
 import type { Action, Card, CardDef, Creature, GameEvent, LeaderDef, Pick, QuestDef, RingResult, Side } from '../engine/types';
 import type { Profile } from '../meta/save';
+import type { OnlineDuel } from '../net/session';
+import { checkAction, isRing } from '../net/wire';
 import { dialog, h, toast } from '../ui/dom';
 import { dpr, INK, label, LAND_NAME, makeCanvas, roundRect, TINT, type Assets } from './assets';
 import { CARD_RATIO, handRects, inside, layout, slots, type Layout, type Rect } from './layout';
@@ -15,6 +17,8 @@ interface Motion { start: number; length: number; kind: Move; dir: number }
 interface Ring { lane: number; attack: boolean; hit: number; crit: number; start: number; from: number; period: number; result: RingResult | null; angle: number; done: (r: RingResult) => void }
 
 const TAU = Math.PI * 2;
+/** Online only: seconds to finish a turn and to stop a ring, so nobody waits forever. */
+const TURN_TIME = 120, RING_TIME = 15;
 const easeOut = (t: number) => 1 - (1 - t) ** 3;
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -47,11 +51,14 @@ export class BattleScreen {
   private sceneFrame = 0; private sceneTime = 0;
   private endTurn: (() => void) | null = null;
   private resizer = new ResizeObserver(() => this.resize());
+  /** Guest only: a move was sent and the host has not answered yet. */
+  private asking = false;
+  private clock = h('p', { class: 'meta', role: 'status' });
   /** Painted frames, exposed so idle behaviour can be checked. */
   frames = 0;
 
-  constructor(private art: Assets, private profile: Profile, private quest: QuestDef, private onEnd: (won: boolean | null, b: Battle) => void) {
-    this.battle = Battle.create(profile.setup(), profile.foeSetup(quest), (Math.random() * 2 ** 32) >>> 0);
+  constructor(private art: Assets, private profile: Profile, private quest: QuestDef, private onEnd: (won: boolean | null, b: Battle) => void, private online: OnlineDuel | null = null) {
+    this.battle = online?.battle ?? Battle.create(profile.setup(), profile.foeSetup(quest), (Math.random() * 2 ** 32) >>> 0);
     this.root.append(this.canvas, this.panel);
     this.canvas.addEventListener('pointerdown', this.down);
     this.canvas.addEventListener('pointermove', this.move);
@@ -74,18 +81,20 @@ export class BattleScreen {
     const b = this.battle;
     this.resize();
     if (this.profile.save.settings.board3d) await this.enter3d();
-    await this.banner(b.active === 0 ? 'You go first!' : `${b.players[1].leader.name} goes first`);
+    if (this.online && !this.online.host) await this.follow();
+    else await this.banner(this.turnText);
     while (this.alive && b.winner === null) {
-      if (b.active === 0) await this.playerTurn(); else await this.foeTurn();
+      this.online?.send({ t: 'turn', mine: b.active === 1 });
+      if (b.active === 0) await this.playerTurn(); else if (this.online) await this.remoteTurn(this.online); else await this.foeTurn();
       if (!this.alive || b.winner !== null) break;
-      await this.fight();
+      if (this.online) await this.duelLanes(this.online); else await this.fight();
       if (!this.alive || b.winner !== null) break;
       const next = foeOf(b.active), out = b.players[next].deck.length === 0;
       b.endTurn();
       this.show();
       if (out) await this.deckOut(next);
       this.board?.focus(null);
-      if (b.winner === null) await this.banner(b.active === 0 ? 'Your turn' : `${b.players[1].leader.name}'s turn`);
+      if (b.winner === null) await this.banner(this.turnText);
     }
     if (!this.alive) return;
     this.refresh();
@@ -95,10 +104,26 @@ export class BattleScreen {
     await this.sleep(900);
     if (this.alive) this.onEnd(b.winner === 0, b);
   }
+  /** What we call the other side. */
+  private get foeName(): string { return this.online?.foe ?? this.battle.players[1].leader.name; }
+  private get turnText(): string {
+    const { active, turn } = this.battle;
+    return turn === 1 ? (active === 0 ? 'You go first!' : `${this.foeName} goes first`) : active === 0 ? 'Your turn' : `${this.foeName}'s turn`;
+  }
   private async playerTurn(): Promise<void> {
     this.open = true;
     this.refresh();
+    const until = performance.now() + TURN_TIME * 1000;
+    const tick = this.online ? setInterval(() => {
+      const left = Math.ceil((until - performance.now()) / 1000);
+      this.clock.textContent = left <= 30 ? `${Math.max(0, left)} seconds left in your turn.` : '';
+      if (left > 0) return;
+      for (const d of document.querySelectorAll<HTMLDialogElement>('dialog[open]')) d.close();
+      toast('Time is up, so your turn ended.');
+      this.endTurn?.();
+    }, 500) : 0;
     await new Promise<void>((resolve) => (this.endTurn = resolve));
+    clearInterval(tick); this.clock.textContent = '';
     this.endTurn = null; this.open = false; this.selection = null; this.targeting = null;
     this.refresh();
   }
@@ -118,6 +143,74 @@ export class BattleScreen {
       await this.sleep(card?.type === 'spell' ? 1500 : a.type === 'play' ? 700 : 1300);
     }
   }
+  // ---- online ----
+  /** Host: the guest's turn. Every move they send is checked against the rules. */
+  private async remoteTurn(o: OnlineDuel): Promise<void> {
+    const b = this.battle;
+    this.refresh();
+    while (this.alive && b.winner === null) {
+      const m = await o.take('act', 'end');
+      if (!this.alive || m.t === 'end') return;
+      const a = checkAction(b, m.a);
+      if (a) b.perform(a);
+      this.show(); // also answers a refused move, so the guest can go on
+    }
+  }
+  /** Host: battle phase. Attacker and defender spin their rings at the same time. */
+  private async duelLanes(o: OnlineDuel): Promise<void> {
+    const b = this.battle, side = b.active;
+    if (!b.hasBattle) return;
+    o.send({ t: 'battle' });
+    await this.banner('Battle!', 650);
+    for (const c of b.attackers()) {
+      if (!this.alive || b.winner !== null) return;
+      if (b.creatureAt(side, c.lane) !== c || b.atk(c) === 0) continue;
+      const target = !!b.opposite(c), spins = (s: Side) => !c.cantAttack && (s === side || target), rest = (s: Side): RingResult => (s === side ? 'hit' : 'miss');
+      if (spins(1)) o.send({ t: 'ring', lane: c.lane, attack: side === 1, open: !target });
+      if (!spins(0)) this.board?.focus(null);
+      const [mine, theirs] = await Promise.all([spins(0) ? this.spin(c, side === 0, !target) : rest(0), spins(1) ? o.take('spun').then((m) => (isRing(m.r) ? m.r : 'miss')) : rest(1)]);
+      if (!this.alive) return;
+      const [hit, guard] = side === 0 ? [mine, theirs] : [theirs, mine];
+      o.send({ t: 'clash', side: foeOf(side), lane: c.lane, hit, guard });
+      this.lunge(side, c.lane, hit, guard);
+      await this.sleep(150);
+      b.clash(c, hit, guard);
+      this.show();
+      await this.sleep(620);
+    }
+  }
+  private lunge(side: Side, lane: number, hit: RingResult, guard: RingResult): void {
+    const c = this.battle.creatureAt(side, lane);
+    if (c && !c.cantAttack) this.animate(side, lane, 'lunge', 380, side === 0 ? -1 : 1);
+    sfx(hit === 'miss' ? 'miss' : guard === 'miss' ? hit : 'block');
+    if (hit === 'miss') this.float('Miss!', () => this.tileCentre(foeOf(side), lane), '#d8d3e6');
+    this.invalidate();
+  }
+  /** Guest: shows what the host reports and answers when asked. */
+  private async follow(): Promise<void> {
+    const o = this.online!, b = this.battle;
+    while (this.alive && b.winner === null) {
+      const m = await o.take();
+      if (!this.alive) return;
+      switch (m.t) {
+        case 'state': o.accept(m); this.asking = false; this.show(); if (b.winner !== null) this.endTurn?.(); break;
+        case 'turn':
+          this.board?.focus(null);
+          await this.banner(this.turnText);
+          if (m.mine) void this.playerTurn().then(() => { if (this.alive && b.winner === null) o.send({ t: 'end' }); });
+          break;
+        case 'battle': await this.banner('Battle!', 650); break;
+        case 'ring': {
+          const c = b.creatureAt(m.attack ? 0 : 1, m.lane);
+          if (c) void this.spin(c, m.attack, m.open).then((r) => o.send({ t: 'spun', r })); else o.send({ t: 'spun', r: 'miss' });
+          break;
+        }
+        case 'clash': if (!this.ring) this.board?.focus(null); this.lunge(m.side, m.lane, m.hit, m.guard); break;
+        case 'empty': void this.askReshuffle().then((yes) => { if (this.alive) o.send({ t: 'again', yes }); }); break;
+      }
+    }
+  }
+
   private async fight(): Promise<void> {
     const b = this.battle, side = b.active;
     if (!b.hasBattle) return;
@@ -142,16 +235,35 @@ export class BattleScreen {
   }
   private async deckOut(side: Side): Promise<void> {
     const b = this.battle, p = b.players[side];
+    if (side === 1 && this.online) {
+      this.online.send({ t: 'empty' });
+      toast(`${this.foeName}'s deck is empty`);
+      const { yes } = await this.online.take('again');
+      if (!this.alive) return;
+      if (yes === true) b.reshuffle(1, true); else b.bleed(1);
+      this.show();
+      return;
+    }
     if (side === 1) { if (this.quest.reshuffle) { b.reshuffle(1, false); toast(`${p.leader.name} reshuffles`); this.show(); } return; }
-    const again = await dialog<boolean>('Your deck is empty', (close) => [
-      h('p', {}, 'Reshuffling returns your hand, your discard pile and everything you have in play to the deck, then draws 5 cards.'),
-      h('div', { class: 'row' },
-        h('button', { class: 'btn green', onclick: () => close(true) }, 'Reshuffle'),
-        h('button', { class: 'btn red', onclick: () => close(false) }, `Keep going, lose ${p.level} health`)),
-    ], false);
+    const again = await this.askReshuffle();
     if (!this.alive) return;
     if (again) b.reshuffle(0, true); else b.bleed(0);
     this.show();
+  }
+  private async askReshuffle(): Promise<boolean> {
+    const p = this.battle.players[0];
+    let limit = 0;
+    const again = await dialog<boolean>('Your deck is empty', (close) => {
+      if (this.online) limit = window.setTimeout(() => close(false), RING_TIME * 2000);
+      return [
+        h('p', {}, 'Reshuffling returns your hand, your discard pile and everything you have in play to the deck, then draws 5 cards.'),
+        h('div', { class: 'row' },
+          h('button', { class: 'btn green', onclick: () => close(true) }, 'Reshuffle'),
+          h('button', { class: 'btn red', onclick: () => close(false) }, `Keep going, lose ${p.level} health`)),
+      ];
+    }, false);
+    clearTimeout(limit);
+    return !!again;
   }
 
   // ---- battle ring ----
@@ -160,10 +272,11 @@ export class BattleScreen {
     let hit = (base[o] + (mod[o] ?? 0)) * (1 + (attack ? p.ring.hit : p.ring.block)), crit = (base[o + 1] + (mod[o + 1] ?? 0)) * (1 + (attack ? p.ring.crit : p.ring.counter));
     crit = Math.min(1, Math.max(0, crit));
     if (undefended || hit + crit > 1) hit = 1 - crit;
-    const slow = this.profile.save.settings.relaxed ? 3.5 : 1;
+    const slow = this.online || this.profile.save.settings.relaxed ? 3.5 : 1; // the same speed for both players online
     const period = (base[4] + Math.random() * (base[5] - base[4])) * this.quest.spin * slow * 1000;
     return new Promise((done) => {
       this.ring = { lane: c.lane, attack, hit, crit, start: Math.random() * (1 - hit - crit), from: performance.now(), period, result: null, angle: 0, done };
+      if (this.online) { const r = this.ring; setTimeout(() => { if (this.alive && this.ring === r) this.stopRing(); }, RING_TIME * 1000); }
       this.board?.focus(c.lane, c.lane < 2);
       this.refresh();
     });
@@ -180,7 +293,7 @@ export class BattleScreen {
   }
 
   // ---- player input ----
-  private get ready(): boolean { return this.open && this.alive && this.battle.winner === null; }
+  private get ready(): boolean { return this.open && !this.asking && this.alive && this.battle.winner === null; }
   private card(uid: number): Card | undefined { return this.battle.players[0].hand.find((c) => c.uid === uid); }
   private point(e: PointerEvent): [number, number] { const r = this.canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
   private down = (e: PointerEvent): void => {
@@ -259,9 +372,11 @@ export class BattleScreen {
   }
   /** Performs the action, or asks for the next target first. */
   private attempt(a: Action): void {
+    if (!this.ready) { this.cancel(); return; }
     const options = this.battle.nextPicks(a);
     if (!options) {
       this.targeting = null; this.selection = null;
+      if (this.online && !this.online.host) { this.asking = true; this.online.send({ t: 'act', a }); this.refresh(); return; }
       this.battle.perform(a);
       this.show();
       if (this.battle.winner !== null) this.endTurn?.();
@@ -324,20 +439,21 @@ export class BattleScreen {
         h('p', { class: 'meta' }, `Deck ${q.deck.length}, hand ${q.hand.length}, discard ${q.discard.length}`));
       if (s.side === 0 && this.ready) actions.push(h('button', { class: 'btn purple', disabled: !b.canUseLeader(0), onclick: () => this.attempt({ type: 'leader', picks: [] }) }, p.cooldown > 0 ? `Ready in ${p.cooldown} turn${p.cooldown > 1 ? 's' : ''}` : 'Use ability'));
     } else {
-      kids.push(h('div', { class: 'info' }, h('div', { class: 'copy' }, h('h3', {}, this.ready ? 'Your turn' : b.active === 0 ? 'Battle' : `${b.players[1].leader.name}'s turn`),
-        h('p', {}, this.ready ? 'Pick a card, or tap one of your creatures to floop it.' : 'Watch the lanes.'))));
+      kids.push(h('div', { class: 'info' }, h('div', { class: 'copy' }, h('h3', {}, this.ready ? 'Your turn' : this.asking ? 'Your turn' : b.active === 0 ? 'Battle' : `${this.foeName}'s turn`),
+        h('p', {}, this.ready ? 'Pick a card, or tap one of your creatures to floop it.' : this.asking ? 'Playing your card.' : 'Watch the lanes.'))));
     }
+    if (this.online) kids.unshift(this.clock);
     const { settings } = this.profile.save;
     if (this.ready && !this.targeting) actions.push(h('button', { class: 'btn green', title: 'Shortcut: E', onclick: () => this.endTurn?.() }, b.turn > 1 && b.creatures(0).length ? 'Battle!' : 'End turn'));
     const tools = h('div', { class: 'tools' },
       h('button', { class: 'mini', 'aria-pressed': String(!!this.board || this.loading), title: this.board ? 'Switch to the flat board' : 'Switch to the 3D board', disabled: this.loading, onclick: () => void this.toggle3d() }, '3D'),
-      h('button', { class: 'mini', 'aria-pressed': String(settings.auto), title: 'Skip the battle ring: you always hit and never block', onclick: () => { settings.auto = !settings.auto; this.profile.persist(); this.refresh(); } }, `Auto battle: ${settings.auto ? 'on' : 'off'}`),
+      this.online ? null : h('button', { class: 'mini', 'aria-pressed': String(settings.auto), title: 'Skip the battle ring: you always hit and never block', onclick: () => { settings.auto = !settings.auto; this.profile.persist(); this.refresh(); } }, `Auto battle: ${settings.auto ? 'on' : 'off'}`),
       h('button', { class: 'mini', onclick: () => void this.leave() }, 'Give up'));
     this.panel.replaceChildren(h('div', { class: 'scroll' }, ...kids.filter((k): k is Node => !!k)), h('div', { class: 'actions' }, ...actions), tools);
     this.invalidate();
   }
   private async leave(): Promise<void> {
-    if (await dialog<boolean>('Give up this duel?', (close) => [h('p', {}, 'You keep your cards but earn nothing.'), h('div', { class: 'row' },
+    if (await dialog<boolean>('Give up this duel?', (close) => [h('p', {}, this.online ? `${this.foeName} wins if you leave now.` : 'You keep your cards but earn nothing.'), h('div', { class: 'row' },
       h('button', { class: 'btn red', onclick: () => close(true) }, 'Give up'), h('button', { class: 'btn grey', onclick: () => close(false) }, 'Keep playing'))])) this.onEnd(null, this.battle);
   }
 
@@ -370,7 +486,10 @@ export class BattleScreen {
   /** Turns engine events into animations. */
   private show(): void {
     const b = this.battle, sounds = new Set<string>(), stack = new Map<string, number>();
-    for (const e of b.events.splice(0) as GameEvent[]) {
+    const events = b.events.splice(0) as GameEvent[];
+    if (this.online?.host) this.online.share(events);
+    for (const e of events) {
+      if (this.online && 'side' in e && e.side === 1) this.announce(e);
       const key = 'lane' in e ? `${e.side}${e.lane}` : `h${e.side}`, delay = (stack.get(key) ?? 0) * 230;
       const text = (s: string, color: string, size?: number) => { stack.set(key, (stack.get(key) ?? 0) + 1); this.float(s, () => ('lane' in e ? this.tileCentre(e.side, e.lane) : this.heroCentre(e.side)), color, delay, size); };
       switch (e.t) {
@@ -390,6 +509,14 @@ export class BattleScreen {
     sounds.forEach((s) => sfx(s));
     this.board?.sync();
     this.refresh();
+  }
+  /** Says in words what the other player just did. */
+  private announce(e: GameEvent): void {
+    const floops = e.t === 'floop' ? this.battle.creatureAt(1, e.lane)?.def : null, { leader } = this.battle.players[1];
+    if (e.t === 'spell') toast(`${e.card.name}: ${e.card.desc}`);
+    if (floops) toast(`${floops.name} floops: ${floops.desc}`);
+    if (e.t === 'leader') toast(`${leader.name}: ${leader.desc}`);
+    if (e.t === 'summon') this.board?.mood('play');
   }
   private animate(side: Side, lane: number, kind: Move, length: number, dir = 1): void {
     if (this.board) this.board.move(side, lane, kind);
@@ -593,12 +720,12 @@ export class BattleScreen {
       roundRect(g, x, y, s, s, s * 0.14); g.lineWidth = active ? 5 : 3; g.strokeStyle = active ? '#ffe34d' : INK; g.stroke();
       if (p.cooldown <= 0) { const q = s * 0.36; this.art.fit(g, 'UI_Star_Full', x + s - q * 0.8, y - q * 0.2, q, q); }
     };
-    const cards = `Deck ${p.deck.length}  Hand ${p.hand.length}`;
+    const cards = `Deck ${p.deck.length}  Hand ${p.hand.length}`, name = this.online ? (side === 0 ? this.online.me : this.online.foe) : l.name;
     if (this.L.portrait) {
       const s = r.h - 10;
       g.fillStyle = 'rgba(26,20,32,.5)'; g.fillRect(r.x, r.y, r.w, r.h);
       portrait(r.x + 6, r.y + 5, s);
-      label(g, l.name, r.x + s + 16, r.y + r.h * 0.28, Math.min(17, r.h * 0.3), '#fff', 'left', undefined, r.w * 0.34);
+      label(g, name, r.x + s + 16, r.y + r.h * 0.28, Math.min(17, r.h * 0.3), '#fff', 'left', undefined, r.w * 0.34);
       bar(r.x + s + 14, r.y + r.h * 0.5, r.w * 0.36, r.h * 0.38);
       const room = p.mp > 9 ? 2.3 : 1.8; // two digits need more space
       magic(r.x + r.w - s * room, r.y + 5, s);
@@ -608,7 +735,7 @@ export class BattleScreen {
     }
     const s = Math.min(r.w * 0.72, r.h * 0.46), x = r.x + (r.w - s) / 2, y = r.y + r.h * 0.05, fs = Math.min(18, r.h * 0.085);
     portrait(x, y, s);
-    label(g, l.name, r.x + r.w / 2, y + s + fs, fs, '#fff', 'center', undefined, r.w - 10);
+    label(g, name, r.x + r.w / 2, y + s + fs, fs, '#fff', 'center', undefined, r.w - 10);
     bar(r.x + 10, y + s + fs * 1.9, r.w - 20, fs * 1.35);
     const ms = Math.min(44, r.h * 0.17);
     magic(r.x + r.w / 2 - ms, y + s + fs * 3.6, ms);

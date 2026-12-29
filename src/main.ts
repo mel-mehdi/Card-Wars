@@ -75,6 +75,22 @@ async function main(): Promise<void> {
     void screen.start();
   };
   const menus = new Menus(art, profile, fight, () => void forgetFiles().finally(() => location.reload()));
+  menus.war.onDuel = (duel) => {
+    for (const d of document.querySelectorAll<HTMLDialogElement>('dialog[open]')) d.close();
+    menus.sleep();
+    const close = (): void => { screen.destroy(); showMenus(); };
+    const screen = new BattleScreen(art, profile, duel.quest, (won) => {
+      if (won === null) { menus.war.gaveUp(); close(); return; }
+      void menus.war.finished(won).then(() => { close(); menus.war.resume(); });
+    }, duel);
+    app.replaceChildren(screen.root);
+    if (import.meta.env.DEV) Object.assign(window, { screen_: screen });
+    void screen.start();
+    return () => { for (const d of document.querySelectorAll<HTMLDialogElement>('dialog[open]')) d.close(); close(); };
+  };
+  // An invitation link opens the Online page with the code filled in.
+  const room = /^[A-Z0-9]{5}$/.exec(new URLSearchParams(location.search).get('room')?.toUpperCase() ?? '')?.[0];
+  if (room) { menus.war.invite = room; history.replaceState(null, '', location.pathname); menus.render('online'); }
   showMenus();
 }
 void main();

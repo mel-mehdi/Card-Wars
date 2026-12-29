@@ -39,6 +39,15 @@ Progress is also saved per browser and per address, so the hosted site and local
 
 Every page and duel opens in 3D. **Settings > 3D graphics**, or the **3D** button in a duel, switches to the flat version at any time and is remembered. On the map, drag to move, scroll, pinch or use **+** and **-** to zoom, and pick a place at the bottom to jump there. On the other pages, drag the scene to turn it a little. The 3D code and models load only when they are needed. If a device cannot show 3D, the game continues in 2D.
 
+## Online wars
+
+The **Online** page lets two people duel each other. Create a room and send the code or link to a friend, or press **Find an opponent** to meet anyone else who is looking. Both players use their current deck and hero.
+
+- The two browsers connect directly (WebRTC). The free public server of [PeerJS](https://peerjs.com) only introduces them, so nothing has to be installed or paid for, but matchmaking depends on that server. Some networks block direct connections.
+- The player who opened the room runs the rules and checks every move of the other. Hidden cards are not sent, but the host's own browser knows both hands, so this suits friendly games and not prize tournaments.
+- Attacker and defender both spin the battle ring, at the relaxed speed. A turn ends after 2 minutes. Leaving counts as a loss; a lost connection does not count.
+- Online duels give no coins, cards or stars.
+
 ## Controls
 
 Tap or drag a card to a glowing lane. Tap one of your creatures to floop it, or your hero to use their ability.
@@ -50,15 +59,16 @@ Keys: `1`-`7` select a card, `E` ends the turn, `Space` stops the battle ring, `
 | --- | --- |
 | `src/engine` | Rules, card effects and AI. No browser code, so both views share it. |
 | `src/meta` | Save game, rewards, decks, chests, forge |
+| `src/net` | Online duels: finding an opponent (`link.ts`), messages and their checks (`wire.ts`), the shared duel (`session.ts`) |
 | `src/view` | Battle screen (2D board, text, hand and input), `board3d.ts` (3D duel), `stage3d.ts` (3D pages), `map3d.ts` (pop-up campaign map), `kit3d.ts` (shared 3D parts), card painting, layout, sound |
 | `src/ui` | Menus and dialogs |
 | `tools` | Importers for card data and art, and for 3D models |
 
-`npm test` runs the rules tests, every card ability, and all 120 quest decks played to the end by the AI.
+`npm test` runs the rules tests, every card ability, all 120 quest decks played to the end by the AI, and whole online duels compared between both players.
 
 ## Differences from the Windows game
 
 - Creatures attack, floop and leave with simple movements instead of the original effects. Sounds are synthesised; the original music and voices are not included.
 - The battle ring spins 3.5 times slower by default. Turn off "Relaxed battle ring" in Settings for the original speed.
-- No stamina, in-app purchases, multiplayer or daily events. Each new star earns one gem.
+- No stamina, in-app purchases or daily events. Online duels work differently from the original's. Each new star earns one gem.
 - Two original bugs are fixed: abilities that raise floop costs now affect the opponent, and drawing a random card removes it from the deck.

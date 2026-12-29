@@ -3,9 +3,11 @@ import type { Card, CardDef, DeckDef, GameData, Land, LeaderDef, QuestDef, Stats
 export interface SavedDeck { name: string; leader: string; lands: Land[]; cards: Record<string, number> }
 export interface Settings { sound: boolean; auto: boolean; relaxed: boolean; board3d: boolean }
 const SETTINGS: Settings = { sound: true, auto: false, relaxed: true, board3d: true };
+const ONLINE = { name: '', won: 0, lost: 0 };
 export interface Save {
   version: 1; coins: number; gems: number; leaders: Record<string, number>; cards: Record<string, number>;
   decks: SavedDeck[]; deck: number; stars: Record<string, number>; settings: Settings;
+  online: { name: string; won: number; lost: number };
 }
 export interface Rewards { won: boolean; coins: number; xp: number; gems: number; cards: CardDef[]; leader: LeaderDef | null; stars: number; level: [number, number]; met: boolean[] }
 
@@ -32,7 +34,7 @@ export class Profile {
     try {
       const s = JSON.parse(this.store?.getItem(KEY) ?? 'null') as Save | null;
       // Saves from older versions lack newer settings.
-      return s?.version === 1 && Array.isArray(s.decks) && s.decks.length ? { ...s, settings: { ...SETTINGS, ...s.settings } } : null;
+      return s?.version === 1 && Array.isArray(s.decks) && s.decks.length ? { ...s, settings: { ...SETTINGS, ...s.settings }, online: { ...ONLINE, ...s.online } } : null;
     } catch { return null; }
   }
   private fresh(): Save {
@@ -40,7 +42,7 @@ export class Profile {
     return {
       version: 1, coins: d.params.New_Player_Coins ?? 0, gems: d.params.New_Player_Gems ?? 0, leaders: { [leader]: 0 },
       cards: { ...starter.cards }, decks: [{ name: 'Deck 1', leader, lands: starter.lands.slice(), cards: { ...starter.cards } }],
-      deck: 0, stars: {}, settings: { ...SETTINGS },
+      deck: 0, stars: {}, settings: { ...SETTINGS }, online: { ...ONLINE },
     };
   }
   persist(): void { try { this.store?.setItem(KEY, JSON.stringify(this.save)); } catch { /* storage full or blocked: keep playing */ } }

@@ -27,12 +27,13 @@ export class Battle {
   private seed = 1;
   private nextUid = 1;
 
-  static create(user: Setup, foe: Setup, seed: number, first?: Side): Battle {
+  /** The campaign shuffles the opponent's landscapes for variety; two real players keep the order they chose. */
+  static create(user: Setup, foe: Setup, seed: number, first?: Side, keepLands = false): Battle {
     const b = new Battle();
     b.seed = seed >>> 0;
     b.players = [b.makePlayer(user), b.makePlayer(foe)];
     const lands = foe.lands.slice();
-    b.shuffle(lands);
+    if (!keepLands) b.shuffle(lands);
     lands.forEach((l, i) => (b.players[1].lanes[i].land = l));
     b.first = b.active = first ?? (b.random() < 0.5 ? 0 : 1);
     for (const side of [0, 1] as Side[]) for (let i = 0; i < 5; i++) b.draw(side);
@@ -357,14 +358,17 @@ export class Battle {
    * Resolves one lane. `ring` is always the human player's result: on their own
    * turn hit/crit deal damage, on the opponent's turn hit blocks and crit counters.
    */
-  strike(attacker: Creature, ring: RingResult): void {
+  strike(attacker: Creature, ring: RingResult): void { if (attacker.side === 0) this.clash(attacker, ring, 'miss'); else this.clash(attacker, 'hit', ring); }
+  /** Resolves one lane between two players: `hit` is the attacker's ring, `guard` the defender's. */
+  clash(attacker: Creature, hit: RingResult, guard: RingResult): void {
     if (attacker.cantAttack) { this.emit({ t: 'block', side: attacker.side, lane: attacker.lane, text: "Can't attack" }); return; }
     const foe = foeOf(attacker.side), target = this.opposite(attacker), power = this.atk(attacker);
-    if (attacker.side === 1 && target && ring !== 'miss') {
-      this.emit({ t: 'block', side: 0, lane: target.lane, text: ring === 'crit' ? 'Counter!' : 'Blocked!' });
-      if (ring === 'crit') this.damage(attacker, this.atk(target), target);
-    } else if (attacker.side === 1 || ring !== 'miss') {
-      const dmg = ring === 'crit' && attacker.side === 0 ? Math.trunc(power * this.players[0].leader.ring[6]) : power;
+    if (hit === 'miss') return;
+    if (target && guard !== 'miss') {
+      this.emit({ t: 'block', side: foe, lane: target.lane, text: guard === 'crit' ? 'Counter!' : 'Blocked!' });
+      if (guard === 'crit') this.damage(attacker, this.atk(target), target);
+    } else {
+      const dmg = hit === 'crit' ? Math.trunc(power * this.players[attacker.side].leader.ring[6]) : power;
       if (target && !target.helpless) this.damage(target, dmg, attacker); else this.hitHero(foe, dmg);
     }
     this.settle();
