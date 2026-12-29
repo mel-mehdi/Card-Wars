@@ -97,7 +97,9 @@ export class Tabletop {
   private deal(count: number): void {
     const n = Math.min(8, count); if (n === this.held || !this.hold) return;
     this.held = n;
-    for (const c of [...this.fan.children] as Mesh<PlaneGeometry, MeshStandardMaterial>[]) { c.removeFromParent(); c.material.dispose(); }
+    // Each child is a pivot holding one card; the geometry and the picture are shared, so only materials go.
+    this.fan.traverse((o) => { if (o instanceof Mesh) (o.material as MeshStandardMaterial).dispose(); });
+    this.fan.clear();
     for (let i = 0; i < n; i++) {
       const pivot = new Group(), c = this.card(this.back), mid = i - (n - 1) / 2;
       // Backs towards us; each card turns about the bottom of the fan.
