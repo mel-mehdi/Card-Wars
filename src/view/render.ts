@@ -45,7 +45,7 @@ const BLUR = `${HEAD}
 uniform vec2 dir;
 void main(){ vec3 c = texture(map, uv).rgb * .227; vec2 a = dir * texel * 1.385, b = dir * texel * 3.231; c += (texture(map, uv + a).rgb + texture(map, uv - a).rgb) * .316 + (texture(map, uv + b).rgb + texture(map, uv - b).rgb) * .0703; color = vec4(c, 1.); }`;
 const FINISH = `${HEAD}
-uniform sampler2D shade, glow1, glow2; uniform float ao, bloom, vignette, mood; uniform vec3 hue;
+uniform sampler2D shade, glow1, glow2; uniform float ao, bloom, vignette, mood, danger; uniform vec3 hue;
 void main(){
   vec3 c = texture(map, uv).rgb;
   if (ao > 0.) c *= mix(vec3(1.), mix(vec3(.34, .26, .44), vec3(1.), texture(shade, uv).r), ao);
@@ -54,7 +54,8 @@ void main(){
   if (mood > 0.) { float l = dot(c, vec3(.3, .55, .15)); c = mix(c, hue * (l * 1.25 + .01) + c * .16, mood * (1. - .55 * smoothstep(.75, 1.6, max(c.r, max(c.g, c.b))))); }
   vec3 over = max(c - .82, 0.); c = min(c, .82) + .18 * (1. - exp(-over / .3));
   c = max(vec3(0.), mix(vec3(dot(c, vec3(.2126, .7152, .0722))), c, 1.08));
-  vec2 e = (uv - .5) * 1.25; c *= 1. - vignette * smoothstep(.25, 1.05, dot(e, e) * 1.5);
+  vec2 e = (uv - .5) * 1.25; float rim = dot(e, e) * 1.5; c *= 1. - vignette * smoothstep(.25, 1.05, rim);
+  c = mix(c, vec3(.42, .02, .03), danger * .6 * smoothstep(.22, 1., rim));
   c = mix(c * 12.92, 1.055 * pow(c, vec3(1. / 2.4)) - .055, step(.0031308, c));
   color = vec4(c + (fract(52.98 * fract(dot(gl_FragCoord.xy, vec2(.0671, .00584)))) - .5) / 255., 1.);
 }`;
@@ -131,12 +132,14 @@ export class Pipeline {
       this.pass('blur', BLUR, a.texture, b, { dir: x }); this.pass('blur', BLUR, b.texture, a, { dir: y });
       this.pass('blur', BLUR, a.texture, c, { dir: x }); this.pass('blur', BLUR, c.texture, d, { dir: y }); this.pass('blur', BLUR, d.texture, c, { dir: x }); this.pass('blur', BLUR, c.texture, d, { dir: y });
     }
-    this.pass('finish', FINISH, main.texture, null, { shade: this.half[0]?.texture ?? null, glow1: this.glow[0]?.texture ?? null, glow2: this.glow[3]?.texture ?? null, ao: this.half.length ? 0.85 : 0, bloom: this.glow.length ? 1 : 0, vignette, mood: this.mood, hue: this.hue });
+    this.pass('finish', FINISH, main.texture, null, { shade: this.half[0]?.texture ?? null, glow1: this.glow[0]?.texture ?? null, glow2: this.glow[3]?.texture ?? null, ao: this.half.length ? 0.85 : 0, bloom: this.glow.length ? 1 : 0, vignette, mood: this.mood, hue: this.hue, danger: this.danger });
     if (front) { gl.autoClear = false; gl.clearDepth(); gl.render(front.scene, front.camera); gl.autoClear = true; }
     this.clock(false);
   }
   /** Coloured light over the whole picture, 0 to 1. */
-  mood = 0; readonly hue = new Color('#ff5a2a');
+  mood = 0;
+  /** Red closing in from the edges while the player is nearly beaten, 0 to 1. */
+  danger = 0; readonly hue = new Color('#ff5a2a');
   private beat = 0; private drawn: Scene | null = null;
   private inverse: Matrix4 | null = null;
   /** Graphics time of a few recent frames in milliseconds, where the browser reveals it. */

@@ -4,6 +4,7 @@ import { LANES, type Card, type CardDef, type Land, type QuestDef, type RingResu
 import { INK, roundRect, TINT, type Assets } from './assets';
 import { air, Effects } from './effects';
 import { Hand3D } from './hand3d';
+import { sfx } from './sound';
 import { applyPose, calm, dispose, ease, easeOut, fitPose, FLAT, GROUND, HALF_LANE, LAND_X, landscape, LANE_Z, Library, mixPose, paint, piece, seatLeader, shadow, Tweens, woodTable, type Pose } from './kit3d';
 import type { Rect } from './layout';
 import { rig, TIME, type Rig, type Skin } from './look';
@@ -46,7 +47,7 @@ export class Board3D {
   private focused: { lane: number; right: boolean } | null = null;
   /** Camera movement on top of its place: a shake that dies away, a push towards the action, and the player's own zoom. */
   private shake = 0; private push = { now: 0, goal: 0, at: new Vector3() }; private zoom = { now: 0, goal: 0, at: new Vector3() }; private nudged = false;
-  private gloom = { now: 0, goal: 0 }; private floods = 0; private close = false; private duels = 0;
+  private gloom = { now: 0, goal: 0 }; private fear = { now: 0, goal: 0 }; private leans = 0; private floods = 0; private close = false; private duels = 0;
   private over = false; private freeze = 0; private lastHit: { power: number; crit: boolean } = { power: 1, crit: false };
   private last = 0;
 
@@ -165,8 +166,9 @@ export class Board3D {
     this.fx.summon(slot.position, color, this.landAt(side, lane), big);
     this.thump(slot.position, 0.35, 0.05);
     if (skin) { skin.gone.value = 1; this.tweens.add(building ? 900 : 620, (t) => { skin.gone.value = t >= 1 ? 0 : 1 - easeOut(t); }); }
-    if (building) this.tweens.add(720, (t) => { const k = easeOut(Math.min(1, t * 1.25)); slot.position.y = GROUND - (1 - k) * p.height * 0.8; slot.position.z = LANE_Z[lane] + Math.sin(t * 60) * 0.12 * (1 - t); }, () => { slot.position.y = GROUND; slot.position.z = LANE_Z[lane]; this.fx.ground(slot.position, this.landAt(side, lane), 1.2, 8); });
-    else { actor.puppet?.play('arrive'); this.glance(LANE_Z[lane]); }
+    if (building) this.tweens.add(720, (t) => { const k = easeOut(Math.min(1, t * 1.25)); slot.position.y = GROUND - (1 - k) * p.height * 0.8; slot.position.z = LANE_Z[lane] + Math.sin(t * 60) * 0.12 * (1 - t); }, () => { slot.position.y = GROUND; slot.position.z = LANE_Z[lane]; this.fx.ground(slot.position, this.landAt(side, lane), 1.2, 8); this.thump(slot.position, 0.5, 0); sfx('land'); });
+    else { actor.puppet?.play('arrive'); sfx('land'); this.glance(LANE_Z[lane]); }
+    this.lean(slot.position.clone().setY(GROUND + p.height * 0.5), 0.07 + 0.03 * big, 0.75);
   }
   private landAt(side: Side, lane: number): Land { return this.battle.players[side].lanes[lane].land; }
   private beat(a: Actor, b: 'step' | 'land' | 'swing' | 'cast', land: Land): void {
@@ -267,7 +269,7 @@ export class Board3D {
   }
   /** The end of the duel: creatures cheer or hang their heads, and the camera moves in on the opponent. */
   finale(won: boolean): void {
-    this.focused = null; this.over = true; this.mood(won ? 'defeated' : 'happy');
+    this.focused = null; this.over = true; this.fear.goal = 0; this.mood(won ? 'defeated' : 'happy');
     if (calm.matches) return;
     for (const a of this.actors.values()) if (!a.building) a.puppet?.play((a.side === 0) === won ? 'cheer' : 'slump');
     this.fx.finale(won);
@@ -286,6 +288,16 @@ export class Board3D {
     m.position.copy(at); m.rotation.y = (face * Math.PI) / 2; m.scale.setScalar(face > 0 ? 300 : 210); m.renderOrder = -2; this.scene.add(m);
     this.tweens.add(900, (t) => { m.material.uniforms.k.value = easeOut(t); });
   }
+  /** Leans the camera towards a spot for a moment, unless a fight already has it. */
+  private lean(at: Vector3, amount: number, seconds: number): void {
+    if (calm.matches || this.focused || this.close || this.over) return;
+    const id = ++this.leans; this.push.at.copy(at); this.push.goal = amount;
+    this.fx.after(seconds, () => { if (this.leans === id && this.push.goal === amount) this.push.goal = 0; });
+  }
+  /** Shows whose turn begins: a short lean towards the opponent for theirs. */
+  turn(side: Side): void { if (side === 1 && this.seat) this.lean(new Vector3(this.seat.x + 12, 6, 0), 0.11, 0.95); }
+  /** The edges of the picture redden while the player is nearly beaten. */
+  peril(on: boolean): void { this.fear.goal = on && !this.over ? 1 : 0; }
   private glance(z: number): void {
     this.foe?.look(-z);
     for (const a of this.actors.values()) a.puppet?.look((z - LANE_Z[a.lane]) * sign(a.side));
@@ -406,6 +418,7 @@ export class Board3D {
     const { push, zoom } = this, glide = (v: { now: number; goal: number }, speed: number) => { const d = v.goal - v.now; v.now = Math.abs(d) < 0.002 ? v.goal : v.now + d * (1 - Math.exp(-speed * real)); return d !== 0; };
     const nudged = [glide(push, 9), glide(zoom, 8), this.shake > 0.01].some(Boolean);
     glide(this.gloom, 5); this.pipe.mood = this.gloom.now;
+    glide(this.fear, 3); this.pipe.danger = this.fear.now * (calm.matches ? 0.6 : 0.62 + 0.38 * Math.sin(now / 420));
     this.shake = this.shake > 0.01 ? this.shake * Math.exp(-6.5 * real) : 0;
     if (nudged || this.nudged) moved = true;
     this.nudged = nudged;

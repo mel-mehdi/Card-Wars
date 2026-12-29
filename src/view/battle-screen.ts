@@ -88,7 +88,7 @@ export class BattleScreen {
     if (this.profile.save.settings.board3d) await this.enter3d();
     this.board?.intro();
     if (this.online && !this.online.host) await this.follow();
-    else await this.banner(this.turnText);
+    else await this.turnBanner();
     while (this.alive && b.winner === null) {
       this.online?.send({ t: 'turn', mine: b.active === 1 });
       if (b.active === 0) await this.playerTurn(); else if (this.online) await this.remoteTurn(this.online); else await this.foeTurn();
@@ -100,7 +100,7 @@ export class BattleScreen {
       this.show();
       this.board?.focus(null);
       if (out) await this.deckOut(next);
-      if (b.winner === null) await this.banner(this.turnText);
+      if (b.winner === null) await this.turnBanner();
     }
     if (!this.alive) return;
     this.refresh();
@@ -210,7 +210,7 @@ export class BattleScreen {
         case 'state': o.accept(m); this.asking = false; this.show(); if (b.winner !== null) this.endTurn?.(); break;
         case 'turn':
           this.board?.focus(null);
-          await this.banner(this.turnText);
+          await this.turnBanner();
           if (m.mine) void this.playerTurn().then(() => { if (this.alive && b.winner === null) o.send({ t: 'end' }); });
           break;
         case 'battle': await this.banner('Battle!', 650); break;
@@ -509,6 +509,21 @@ export class BattleScreen {
       g.restore(); g.globalAlpha = 1;
     } });
   }
+  /** Announces a turn with a sound and, for the opponent's, a look at them. */
+  private async turnBanner(): Promise<void> {
+    if (!this.alive) return;
+    const { active } = this.battle;
+    sfx(active === 0 ? 'turn' : 'foe');
+    if (this.battle.turn > 1) this.board?.turn(active);
+    await this.banner(this.turnText);
+  }
+  /** Below 30% health the picture and a heartbeat warn the player. */
+  private low = false;
+  private tension(): void {
+    const { hp, maxHp } = this.battle.players[0], low = this.battle.winner === null && hp > 0 && hp <= maxHp * 0.3;
+    if (low && !this.low) sfx('danger');
+    this.low = low; this.board?.peril(low);
+  }
   private async banner(text: string, ms = 900): Promise<void> {
     if (!this.alive) return;
     const [tile] = this.L.tiles[0], last = this.L.tiles[0][3], cx = (tile.x + last.x + last.w) / 2, cy = tile.y;
@@ -544,9 +559,9 @@ export class BattleScreen {
       const text = (s: string, color: string, size?: number) => { stack.set(key, (stack.get(key) ?? 0) + 1); this.float(s, () => ('lane' in e ? this.tileCentre(e.side, e.lane) : this.heroCentre(e.side)), color, delay, size); };
       switch (e.t) {
         case 'damage': this.hurt(e.n, () => this.tileCentre(e.side, e.lane), delay); stack.set(key, (stack.get(key) ?? 0) + 1); if (this.board) this.board.react(e.side, e.lane, magic ? 'burn' : 'hit'); else this.animate(e.side, e.lane, 'shake', 320); break;
-        case 'heal': text(`+${e.n}`, '#8df07f'); this.board?.react(e.side, e.lane, 'heal'); break;
+        case 'heal': text(`+${e.n}`, '#8df07f'); sounds.add('heal'); this.board?.react(e.side, e.lane, 'heal'); break;
         case 'hero': text(e.n > 0 ? `-${e.n}` : `+${-e.n}`, e.n > 0 ? '#ff6b5e' : '#8df07f', 40); if (e.n > 0) { sounds.add('hit'); this.board?.wound(e.side); } break;
-        case 'buff': case 'debuff': text(`${e.n! > 0 ? '+' : ''}${e.n} ${e.text}`, e.t === 'buff' ? '#ffe34d' : '#d9a5ff', 22); if (e.lane !== undefined && e.lane >= 0) this.board?.react(e.side, e.lane, e.t); break;
+        case 'buff': case 'debuff': text(`${e.n! > 0 ? '+' : ''}${e.n} ${e.text}`, e.t === 'buff' ? '#ffe34d' : '#d9a5ff', 22); sounds.add(e.t); if (e.lane !== undefined && e.lane >= 0) this.board?.react(e.side, e.lane, e.t); break;
         case 'block': text(e.text!, '#9fdcff', 24); if (/^(Blocked|Counter)/.test(e.text!)) this.board?.react(e.side, e.lane, e.text === 'Counter!' ? 'counter' : 'block'); break;
         case 'floop': text('Floop!', '#ffe34d'); if (this.board) this.board.react(e.side, e.lane, 'floop'); else this.animate(e.side, e.lane, 'pop', 420); sounds.add('floop'); break;
         case 'summon': if (!this.board) this.animate(e.side, e.lane, 'pop', 300); sounds.add('card'); break;
@@ -557,6 +572,7 @@ export class BattleScreen {
       }
     }
     sounds.forEach((s) => sfx(s));
+    this.tension();
   }
   /** Says in words what the other player just did. */
   private announce(e: GameEvent): void {
@@ -620,7 +636,7 @@ export class BattleScreen {
       this.root.prepend(board.canvas);
       this.canvas.classList.add('over');
       this.fitBoard();
-      board.sync(true);
+      board.sync(true); board.peril(this.low);
       this.tick(performance.now());
     } catch (e) {
       console.warn('3D board unavailable', e);
