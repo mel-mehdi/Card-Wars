@@ -8,10 +8,11 @@ import { dialog, h, toast } from '../ui/dom';
 import { dpr, INK, label, LAND_NAME, makeCanvas, roundRect, TINT, type Assets } from './assets';
 import { CARD_RATIO, handRects, inside, layout, slots, type Layout, type Rect } from './layout';
 import { sfx } from './sound';
-import type { Board3D, Move } from './board3d';
+import type { Board3D } from './board3d';
 
 type G = CanvasRenderingContext2D;
 type Selection = { kind: 'hand'; uid: number } | { kind: 'lane'; side: Side; lane: number } | { kind: 'hero'; side: Side };
+type Move = 'lunge' | 'shake' | 'pop';
 interface Anim { start: number; length: number; draw(g: G, t: number): void }
 interface Motion { start: number; length: number; kind: Move; dir: number }
 interface Ring { lane: number; attack: boolean; hit: number; crit: number; start: number; from: number; period: number; result: RingResult | null; angle: number; done: (r: RingResult) => void }
@@ -50,6 +51,8 @@ export class BattleScreen {
   private loading = false;
   private sceneFrame = 0; private sceneTime = 0;
   private endTurn: (() => void) | null = null;
+  /** Last mouse position over the board; null for touch and outside. */
+  private mouse: { x: number; y: number } | null = null;
   private resizer = new ResizeObserver(() => this.resize());
   /** Guest only: a move was sent and the host has not answered yet. */
   private asking = false;
@@ -64,6 +67,8 @@ export class BattleScreen {
     this.canvas.addEventListener('pointermove', this.move);
     this.canvas.addEventListener('pointerup', this.up);
     this.canvas.addEventListener('pointercancel', () => { this.drag = null; this.invalidate(); });
+    this.canvas.addEventListener('pointerleave', () => { this.mouse = null; this.board?.hand.point(null); this.invalidate(); });
+    this.canvas.addEventListener('wheel', (e) => { if (!this.board) return; e.preventDefault(); this.board.zoomBy(-Math.sign(e.deltaY) * 0.2, e.offsetX, e.offsetY); this.invalidate(); }, { passive: false });
     addEventListener('keydown', this.key);
     this.resizer.observe(this.root);
   }
@@ -81,6 +86,7 @@ export class BattleScreen {
     const b = this.battle;
     this.resize();
     if (this.profile.save.settings.board3d) await this.enter3d();
+    this.board?.intro();
     if (this.online && !this.online.host) await this.follow();
     else await this.banner(this.turnText);
     while (this.alive && b.winner === null) {
@@ -100,8 +106,8 @@ export class BattleScreen {
     this.refresh();
     sfx(b.winner === 0 ? 'win' : 'lose');
     this.board?.focus(null);
-    this.board?.mood(b.winner === 0 ? 'defeated' : 'happy');
-    await this.sleep(900);
+    this.board?.finale(b.winner === 0);
+    await this.sleep(this.board && !calm.matches ? 2300 : 900);
     if (this.alive) this.onEnd(b.winner === 0, b);
   }
   /** What we call the other side. */
@@ -172,19 +178,26 @@ export class BattleScreen {
       if (!this.alive) return;
       const [hit, guard] = side === 0 ? [mine, theirs] : [theirs, mine];
       o.send({ t: 'clash', side: foeOf(side), lane: c.lane, hit, guard });
-      this.lunge(side, c.lane, hit, guard);
-      await this.sleep(150);
+      await this.sleep(this.lunge(side, c.lane, hit, guard));
+      if (!this.alive) return;
       b.clash(c, hit, guard);
       this.show();
-      await this.sleep(620);
+      await this.sleep(this.board ? 900 : 620);
     }
   }
-  private lunge(side: Side, lane: number, hit: RingResult, guard: RingResult): void {
+  /** Shows an attack and returns the milliseconds until it lands. */
+  private lunge(side: Side, lane: number, hit: RingResult, guard: RingResult): number {
     const c = this.battle.creatureAt(side, lane);
-    if (c && !c.cantAttack) this.animate(side, lane, 'lunge', 380, side === 0 ? -1 : 1);
-    sfx(hit === 'miss' ? 'miss' : guard === 'miss' ? hit : 'block');
-    if (hit === 'miss') this.float('Miss!', () => this.tileCentre(foeOf(side), lane), '#d8d3e6');
+    let wait = this.online && !this.board ? 480 : 150; // the other player may be watching in 3D
+    if (c && !c.cantAttack) { if (this.board) wait = this.board.attack(side, lane, hit, guard); else this.motions.set(`${side}${lane}`, { start: performance.now(), length: 380, kind: 'lunge', dir: side === 0 ? -1 : 1 }); }
+    setTimeout(() => {
+      if (!this.alive) return;
+      sfx(hit === 'miss' ? 'miss' : guard === 'miss' ? hit : 'block');
+      if (hit === 'miss') this.float('Miss!', () => this.tileCentre(foeOf(side), lane), '#d8d3e6');
+      this.invalidate();
+    }, wait - 150);
     this.invalidate();
+    return wait;
   }
   /** Guest: shows what the host reports and answers when asked. */
   private async follow(): Promise<void> {
@@ -223,14 +236,11 @@ export class BattleScreen {
       if (needsRing && !this.profile.save.settings.auto) result = await this.spin(c, side === 0, !target);
       else this.board?.focus(null);
       if (!this.alive) return;
-      if (!c.cantAttack) this.animate(side, c.lane, 'lunge', 380, side === 0 ? -1 : 1);
-      sfx(side === 0 ? result : result === 'miss' ? 'hit' : 'block');
-      if (side === 0 && result === 'miss') this.float('Miss!', () => this.tileCentre(1, c.lane), '#d8d3e6');
-      this.invalidate();
-      await this.sleep(150);
+      await this.sleep(side === 0 ? this.lunge(0, c.lane, result, 'miss') : this.lunge(1, c.lane, 'hit', result));
+      if (!this.alive) return;
       b.strike(c, result);
       this.show();
-      await this.sleep(620);
+      await this.sleep(this.board ? 900 : 620);
     }
   }
   private async deckOut(side: Side): Promise<void> {
@@ -302,6 +312,13 @@ export class BattleScreen {
     if (i >= 0 && !this.targeting) { this.drag = { card: hand[i], x, y, x0: x, y0: y, moved: false }; this.canvas.setPointerCapture(e.pointerId); }
   };
   private move = (e: PointerEvent): void => {
+    if (this.board && e.pointerType === 'mouse') {
+      const [x, y] = this.point(e); this.mouse = { x, y };
+      this.board.hand.point(this.ring || this.targeting || this.drag?.moved ? null : this.mouse);
+      if (this.selection || this.targeting) this.drawHighlights(this.g);
+      this.canvas.style.cursor = this.drag?.moved ? 'grabbing' : inside(this.L.hand, x, y) && this.board.hand.hovered >= 0 ? 'pointer' : '';
+      this.invalidate3d();
+    }
     if (!this.drag) return;
     [this.drag.x, this.drag.y] = this.point(e);
     if (!this.drag.moved && this.ready && Math.hypot(this.drag.x - this.drag.x0, this.drag.y - this.drag.y0) > 9) {
@@ -470,6 +487,17 @@ export class BattleScreen {
       g.globalAlpha = 1;
     } });
   }
+  /** Damage as a number on a splash that jumps out and drops away. */
+  private hurt(n: number, at: () => [number, number], delay: number): void {
+    const side = Math.random() < 0.5 ? -1 : 1;
+    this.anims.push({ start: performance.now() + delay, length: 1050, draw: (g, t) => {
+      const [x, y] = at(), big = Math.min(1.5, 0.95 + n / 40), pop = calm.matches ? 1 : t < 0.12 ? 0.4 + (t / 0.12) * 1.05 : 1 + 0.45 * Math.exp(-(t - 0.12) * 14), dx = calm.matches ? 0 : side * t * 34, dy = calm.matches ? 0 : -70 * t + 88 * t * t;
+      g.save(); g.translate(x + dx, y + dy); g.scale(pop * big, pop * big); g.globalAlpha = t > 0.72 ? (1 - t) / 0.28 : 1;
+      g.save(); g.rotate(side * 0.12); g.beginPath(); for (let i = 0; i < 22; i++) { const a = (i / 22) * TAU, r = i % 2 ? 22 : 33 + ((i * 7) % 5); g.lineTo(Math.cos(a) * r * 1.12, Math.sin(a) * r * 0.92); } g.closePath(); g.fillStyle = '#e5382b'; g.lineWidth = 4; g.strokeStyle = INK; g.stroke(); g.fill(); g.restore();
+      label(g, `-${n}`, 0, 2, 32, '#fff');
+      g.restore(); g.globalAlpha = 1;
+    } });
+  }
   private async banner(text: string, ms = 900): Promise<void> {
     if (!this.alive) return;
     const [tile] = this.L.tiles[0], last = this.L.tiles[0][3], cx = (tile.x + last.x + last.w) / 2, cy = tile.y;
@@ -493,16 +521,16 @@ export class BattleScreen {
       const key = 'lane' in e ? `${e.side}${e.lane}` : `h${e.side}`, delay = (stack.get(key) ?? 0) * 230;
       const text = (s: string, color: string, size?: number) => { stack.set(key, (stack.get(key) ?? 0) + 1); this.float(s, () => ('lane' in e ? this.tileCentre(e.side, e.lane) : this.heroCentre(e.side)), color, delay, size); };
       switch (e.t) {
-        case 'damage': text(`-${e.n}`, '#ff6b5e', 36); this.animate(e.side, e.lane, 'shake', 320); break;
-        case 'heal': text(`+${e.n}`, '#8df07f'); break;
-        case 'hero': text(e.n > 0 ? `-${e.n}` : `+${-e.n}`, e.n > 0 ? '#ff6b5e' : '#8df07f', 40); if (e.n > 0) { sounds.add('hit'); this.board?.mood(e.side === 1 ? 'sad' : 'happy'); } break;
-        case 'buff': case 'debuff': text(`${e.n! > 0 ? '+' : ''}${e.n} ${e.text}`, e.t === 'buff' ? '#ffe34d' : '#d9a5ff', 22); break;
-        case 'block': text(e.text!, '#9fdcff', 24); break;
-        case 'floop': text('Floop!', '#ffe34d'); this.animate(e.side, e.lane, 'pop', 420); sounds.add('floop'); break;
+        case 'damage': this.hurt(e.n, () => this.tileCentre(e.side, e.lane), delay); stack.set(key, (stack.get(key) ?? 0) + 1); if (this.board) this.board.react(e.side, e.lane, 'hit'); else this.animate(e.side, e.lane, 'shake', 320); break;
+        case 'heal': text(`+${e.n}`, '#8df07f'); this.board?.react(e.side, e.lane, 'heal'); break;
+        case 'hero': text(e.n > 0 ? `-${e.n}` : `+${-e.n}`, e.n > 0 ? '#ff6b5e' : '#8df07f', 40); if (e.n > 0) { sounds.add('hit'); this.board?.wound(e.side); } break;
+        case 'buff': case 'debuff': text(`${e.n! > 0 ? '+' : ''}${e.n} ${e.text}`, e.t === 'buff' ? '#ffe34d' : '#d9a5ff', 22); if (e.lane !== undefined && e.lane >= 0) this.board?.react(e.side, e.lane, e.t); break;
+        case 'block': text(e.text!, '#9fdcff', 24); if (/^(Blocked|Counter)/.test(e.text!)) this.board?.react(e.side, e.lane, e.text === 'Counter!' ? 'counter' : 'block'); break;
+        case 'floop': text('Floop!', '#ffe34d'); if (this.board) this.board.react(e.side, e.lane, 'floop'); else this.animate(e.side, e.lane, 'pop', 420); sounds.add('floop'); break;
         case 'summon': if (!this.board) this.animate(e.side, e.lane, 'pop', 300); sounds.add('card'); break;
         case 'mp': text(`${e.n > 0 ? '+' : ''}${e.n} magic`, '#d9a5ff', 24); break;
-        case 'leader': text(b.players[e.side].leader.name + '!', '#ffe34d'); sounds.add('spell'); break;
-        case 'spell': this.reveal(e.card); sounds.add('spell'); break;
+        case 'leader': text(b.players[e.side].leader.name + '!', '#ffe34d'); if (e.side === 1) this.board?.mood('rare'); sounds.add('spell'); break;
+        case 'spell': if (this.board && !calm.matches) { this.board.cast(e.card, e.side); if (e.side === 1) this.board.mood('rare'); } else this.reveal(e.card); sounds.add('spell'); break;
         case 'death': if (e.card) { if (!this.board) this.ghost(e.card, e.side, e.lane); if (e.card.type === 'creature') sounds.add('death'); } break;
       }
     }
@@ -519,8 +547,7 @@ export class BattleScreen {
     if (e.t === 'summon') this.board?.mood('play');
   }
   private animate(side: Side, lane: number, kind: Move, length: number, dir = 1): void {
-    if (this.board) this.board.move(side, lane, kind);
-    else this.motions.set(`${side}${lane}`, { start: performance.now(), length, kind, dir });
+    this.motions.set(`${side}${lane}`, { start: performance.now(), length, kind, dir });
   }
   private ghost(card: CardDef, side: Side, lane: number): void {
     const s = slots(this.L.tiles[side][lane], side);
@@ -599,16 +626,16 @@ export class BattleScreen {
     const a = this.L.tiles[1][0], z = this.L.tiles[0][3], top = (z.y + z.h) * (this.L.portrait ? 0.2 : 0.33);
     this.board?.resize(this.W, this.H, { x: a.x, y: a.y + top, w: z.x + z.w - a.x, h: z.y + z.h - a.y - top }, this.L.portrait);
   }
-  /** Idle animation runs at 30 frames per second; movement uses every frame. */
   private tick = (now: number): void => {
     if (!this.alive || !this.board) return;
     this.sceneFrame = calm.matches && !this.board.busy ? 0 : requestAnimationFrame(this.tick);
-    if (!this.board.busy && !this.ring && now - this.sceneTime < 31 && this.sceneFrame) return;
+    if (!this.board.busy && !this.ring && now - this.sceneTime < this.board.rest && this.sceneFrame) return;
     this.sceneTime = now;
     if (this.board.render(now)) this.invalidate();
   };
+  private invalidate3d(): void { if (this.board && !this.sceneFrame) this.sceneFrame = requestAnimationFrame(this.tick); }
   invalidate(): void {
-    if (this.board && !this.sceneFrame) this.sceneFrame = requestAnimationFrame(this.tick);
+    this.invalidate3d();
     if (!this.frame && this.alive) this.frame = requestAnimationFrame((t) => { this.frame = 0; this.paint(t); });
   }
 
@@ -691,7 +718,7 @@ export class BattleScreen {
   private drawLabel(g: G, side: Side, i: number): void {
     const lane = this.battle.players[side].lanes[i], c = lane.creature, at = this.board!.label(side, i);
     if (lane.disabled) label(g, 'Blocked', at.x, at.y, Math.min(24, at.w * 0.3), '#ff9c8f');
-    if (!c || (this.ring && this.ring.lane !== i)) return;
+    if (!c || !this.board!.landed(side, i) || this.board!.hand.casting || (this.ring && this.ring.lane !== i)) return;
     const w = Math.max(72, Math.min(150, at.w)), k = w / 338;
     g.save();
     g.translate(at.x - w / 2, at.y - 434 * k); g.scale(k, k);
@@ -748,11 +775,20 @@ export class BattleScreen {
     if (this.targeting) { for (const o of this.targeting.options) if (o.kind === 'lane') tiles.push({ side: o.side, lane: o.lane, color: '#ff5e9c' }); }
     else if (s?.kind === 'lane') tiles.push({ side: s.side, lane: s.lane, color: '#6ccdf0' });
     else if (card && this.ready) for (const lane of this.battle.playableLanes(0, card)) if (lane >= 0) tiles.push({ side: 0, lane, color: '#ffe34d' });
-    if (this.board) this.board.highlight(tiles); else for (const t of tiles) glow(this.L.tiles[t.side][t.lane], t.color);
+    if (this.board) this.board.highlight(tiles, this.pointed()); else for (const t of tiles) glow(this.L.tiles[t.side][t.lane], t.color);
   }
+
+  /** The lane under the mouse or the dragged card. */
+  private pointed(): { side: Side; lane: number } | null { const at = this.drag?.moved ? this.drag : this.mouse; return at ? this.board!.pick(at.x, at.y, !!this.drag?.moved) : null; }
 
   private drawHand(g: G): void {
     const b = this.battle, hand = b.players[0].hand, rects = handRects(this.L, hand.length), sel = this.selection?.kind === 'hand' ? this.selection.uid : -1;
+    if (this.board) {
+      const drag = this.drag?.moved ? this.drag : null, [me, foe] = this.L.heroes, spot = (r: Rect) => ({ x: r.x + r.w / 2, y: r.y + r.h * 0.6 });
+      this.board.hand.places(spot(me), spot(foe));
+      this.board.hand.sync(hand.map((c, i) => ({ uid: c.uid, def: c.def, rect: rects[i], usable: this.ready && b.playableLanes(0, c).length > 0, cost: b.cost(0, c.def), selected: c.uid === sel, drag: drag?.card.uid === c.uid ? { x: drag.x, y: drag.y } : null })));
+      return;
+    }
     const one = (c: Card, r: Rect, lift: number) => {
       const usable = this.ready && b.playableLanes(0, c).length > 0;
       g.drawImage(this.art.card(c.def, r.w), r.x, r.y - lift, r.w, r.h);

@@ -1,8 +1,9 @@
 """Builds public/models/ (3D models for the 3D view) from a locally installed copy of the Windows game.
 
     pip install UnityPy pillow
-    python tools/import_models.py ["path/to/Card Wars_Data"]
+    python tools/import_models.py ["path/to/Card Wars_Data"] [--only l_]
 
+--only rebuilds just the files whose name starts with that text and leaves the others alone.
 Each prefab becomes one standard .glb file with its texture and animations.
 index.json maps cards, leaders and arenas to those files.
 """
@@ -10,7 +11,9 @@ import io, json, math, multiprocessing, struct, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-GAME = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT.parent / "Card Wars" / "Card Wars_Data"
+ONLY = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else ""
+ARGS = [a for a in sys.argv[1:] if a not in ("--only", ONLY)]
+GAME = Path(ARGS[0]) if ARGS else ROOT.parent / "Card Wars" / "Card Wars_Data"
 OUT = ROOT / "public" / "models"
 WORKERS = 3  # each one holds the whole game file in memory
 FPS = 15
@@ -20,7 +23,10 @@ PROPS = dict(p_chest="NormalParent/NChest", p_gemchest="PremiumParent/PChest", p
              p_gems="ButtonGems/MarketGems/Gems", p_bmo="Menu Main Level/BackgroundBMO")
 SEASONAL = {"HalloweenChest", "ChristmasChest"}  # the game shows only one skin at a time
 # Animations kept per seated opponent; the rest are never shown.
-MOODS = dict(idle="Idle", fidget="Fidget", play="PlayCard", happy="Happy", sad="Sad", defeated="Defeated")
+MOODS = dict(idle="Idle", fidget="Fidget", play="PlayCard", happy="Happy", sad="Sad", defeated="Defeated", rare="PlayRare")
+# Pictures for sparks, smoke and flashes, packed into fx.webp in this order, four to a row. A star marks drawings on black.
+EFFECTS = ["Smoke_Grey_PNG", "StarBurst1_PNG", "StarBurst2_PNG", "HitImpactA1_PNG", "DamgeHit2_PNG", "Battle_CerebralBloodstorm_PNG", "BurstSparkles2x2_PNG", "Flare0_light",
+           "FloopAnimation_Trail_Speedline_TGA", "Swirl_PNG*", "SmokySwirl_PNG", "StarBurst3_PNG", "Glow_ball3_grey_TGA", "Bubbles2x2_PNG", "Battle_Spell_Volcano_Damage2x2_PNG", "CandyGroup2x2_PNG"]
 
 
 def table(name):
@@ -324,10 +330,21 @@ def jobs():
     return files, index
 
 
+def effects(env, cell=256):
+    from PIL import Image
+    found = {o.peek_name(): o for o in env.objects if o.type.name == "Texture2D" and o.peek_name().startswith("FX_")}
+    sheet = Image.new("RGBA", (cell * 4, cell * 4))
+    for i, name in enumerate(EFFECTS):
+        img = found[f"FX_{name.rstrip('*')}"].read().image.convert("RGBA").resize((cell - 8, cell - 8), Image.LANCZOS)
+        if name.endswith("*"): img.putalpha(img.convert("L").point(lambda v: min(255, v * 2)))
+        sheet.paste(img, (i % 4 * cell + 4, i // 4 * cell + 4))
+    sheet.save(OUT / "fx.webp", "WEBP", quality=88, method=5)
+
+
 def work(part):
     import UnityPy
     files, _ = jobs()
-    mine = sorted(files)[part::WORKERS]
+    mine = [f for f in sorted(files) if f.startswith(ONLY)][part::WORKERS]
     env, roots = UnityPy.load(str(GAME / "data.unity3d")), {}
     wanted = {files[f][0].lower() for f in mine}
     tails = {files[f][0].split("/")[-1]: files[f][0] for f in mine if "/" in files[f][0]}
@@ -346,6 +363,9 @@ def work(part):
             while up.m_Father.m_PathID and at.count("/") < tails[name].count("/"): up = up.m_Father.read(); at = f"{up.m_GameObject.read().m_Name}/{at}"
             if at == tails[name]: roots.setdefault(at.lower(), t)
     problems = []
+    if part == 0:
+        try: effects(env)
+        except Exception as e: problems.append(f"effects: {type(e).__name__} {e}")
     for f in mine:
         prefab, size, rule = files[f]
         tr = roots.get(prefab.lower())
@@ -365,7 +385,7 @@ def work(part):
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    for old in OUT.glob("*.glb"): old.unlink()
+    for old in OUT.glob(f"{ONLY}*.glb"): old.unlink()
     files, index = jobs()
     with multiprocessing.Pool(WORKERS) as pool: problems = sum(pool.map(work, range(WORKERS), chunksize=1), [])
     (OUT / "index.json").write_text(json.dumps(index, separators=(",", ":")), "utf-8")

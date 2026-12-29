@@ -1,18 +1,19 @@
 import {
   AdditiveBlending, AnimationMixer, Box3, BoxGeometry, CanvasTexture, Group, LoopOnce, Mesh, MeshBasicMaterial, PerspectiveCamera, PlaneGeometry, Quaternion,
-  Sprite, SpriteMaterial, SRGBColorSpace, Texture, Vector2, Vector3, type AnimationClip, type Material, type Object3D,
+  Sprite, SRGBColorSpace, Texture, Vector2, Vector3, type AnimationClip, type Material, type Object3D,
 } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { clone } from 'three/addons/utils/SkeletonUtils.js';
 import { LANES, type CardDef } from '../engine/types';
-import { INK, makeCanvas, type Assets } from './assets';
+import { INK, makeCanvas, TINT, type Assets } from './assets';
 import type { Rect } from './layout';
+import { dress, ownSkin, type Skin } from './look';
 
 /** Written by tools/import_models.py. Absent when a copy of the site ships without models. */
 export interface Seat { file: string; chair: boolean; x: number; y: number; chairX: number; chairY: number }
 export interface ModelIndex { cards: Record<string, string>; arenas: Record<string, string[]>; lands: Record<string, string[]>; leaders: Record<string, Seat> }
 export interface Model { scene: Object3D; clips: AnimationClip[]; box: Box3 }
-export interface Placed { object: Object3D; model: Model }
+export interface Placed { object: Object3D; model: Model; file: string }
 export interface Pose { eye: Vector3; at: Vector3; shift: Vector2 }
 
 // World units and positions are the original game's, mirrored to a right-handed scene.
@@ -57,8 +58,8 @@ export class Library {
           const mat = o.material as MeshBasicMaterial;
           if (mat.userData.additive) mat.blending = AdditiveBlending;
           if (mat.userData.solid) { mat.depthWrite = true; mat.alphaTest = 0.05; }
-          if (mat.map) mat.map.anisotropy = 4;
         });
+        dress(scene, file);
         const idle = animations.find((a) => a.name === 'idle');
         if (idle) { const mixer = new AnimationMixer(scene); mixer.clipAction(idle).play(); mixer.update(0); }
         scene.updateMatrixWorld(true);
@@ -74,7 +75,7 @@ export class Library {
     if (!model || this.dead) return null;
     const object = clone(model.scene);
     put(object); parent.add(object);
-    return { object, model };
+    return { object, model, file: file! };
   }
   dispose(): void {
     this.dead = true;
@@ -105,7 +106,7 @@ export function cardMesh(art: Assets, def: CardDef, w: number, live = false): Me
   const back = new MeshBasicMaterial({ map: paint(169, 240, (g) => art.draw(g, 'CardBack', 0, 0, 169, 240)) });
   return new Mesh(new BoxGeometry(w, (w * 479) / 338, 0.3), [edge, edge, edge, edge, new MeshBasicMaterial({ map: face }), back]);
 }
-export interface Piece { body: Group; mixer: AnimationMixer | null; height: number; width: number; depth: number; real: boolean }
+export interface Piece { body: Group; mixer: AnimationMixer | null; height: number; width: number; depth: number; real: boolean; skin: Skin | null; model: Object3D | null }
 /** A creature or building at duel size, facing +z. Without a model it becomes a standing card. */
 export async function piece(lib: Library, art: Assets, def: CardDef, intro = false, live = false): Promise<Piece> {
   const building = def.type === 'building', body = new Group(), m = await lib.model(lib.index?.cards[def.id]);
@@ -113,13 +114,14 @@ export async function piece(lib: Library, art: Assets, def: CardDef, intro = fal
     const w = building ? 4.6 : 5.6, height = (w * 479) / 338, card = cardMesh(art, def, w, live && !building);
     card.position.y = height / 2; card.rotation.x = -0.22;
     body.add(card);
-    return { body, mixer: null, height, width: w, depth: 3.4 / 1.5, real: false };
+    return { body, mixer: null, height, width: w, depth: 3.4 / 1.5, real: false, skin: null, model: null };
   }
   const o = clone(m.scene), size = m.box.getSize(new Vector3());
   // Creatures share one scale; only extreme sizes are adjusted.
   const k = building ? Math.min(1.25, 9 / Math.max(size.x, size.z)) : Math.min(1.75, 9.5 / size.x, 8.5 / size.y) * (size.y < 2.4 ? 1.25 : 1);
   o.scale.multiplyScalar(k);
   body.add(o);
+  const own = ownSkin(o, TINT[def.faction]);
   const idle = m.clips.find((c) => c.name === 'idle'), start = m.clips.find((c) => c.name === 'intro');
   let mixer: AnimationMixer | null = null;
   if (idle) {
@@ -132,7 +134,7 @@ export async function piece(lib: Library, art: Assets, def: CardDef, intro = fal
     } else { wait.play(); wait.time = Math.random() * idle.duration; }
     mixer.update(0);
   }
-  return { body, mixer, height: m.box.max.y * k, width: Math.max(3, size.x * k), depth: Math.max(2, size.z * k), real: true };
+  return { body, mixer, height: m.box.max.y * k, width: Math.max(3, size.x * k), depth: Math.max(2, size.z * k), real: true, skin: own, model: o };
 }
 /** One landscape on the board. The far side's lanes count from their own left, so their pieces run the other way. */
 export async function landscape(lib: Library, art: Assets, scene: Object3D, near: boolean, lane: number, land: string): Promise<Object3D | null> {
@@ -173,7 +175,6 @@ export async function seatLeader(lib: Library, scene: Object3D, leader: string, 
 interface Tween { start: number; length: number; step(t: number): void; end?(): void }
 export class Tweens {
   private list: Tween[] = [];
-  private star: Texture | null = null;
   get active(): boolean { return this.list.length > 0; }
   add(length: number, step: (t: number) => void, end?: () => void): void { this.list.push({ start: performance.now(), length, step, end }); step(0); }
   run(now: number): void {
@@ -182,17 +183,6 @@ export class Tweens {
       const k = (now - t.start) / t.length;
       if (k >= 1) { t.step(1); t.end?.(); } else { t.step(Math.max(0, k)); this.list.push(t); }
     }
-  }
-  /** Stars flying out sideways and up, spread across the `along` direction. */
-  burst(scene: Object3D, at: Vector3, color: string, count: number, size = 1, along = new Vector3(0, 0, 1)): void {
-    this.star ??= paint(64, 64, (g) => { g.translate(32, 32); g.fillStyle = '#fff'; g.beginPath(); for (let i = 0; i < 10; i++) { const a = (i / 10) * Math.PI * 2, r = i % 2 ? 13 : 30; g.lineTo(Math.cos(a) * r, Math.sin(a) * r); } g.closePath(); g.fill(); });
-    const parts = Array.from({ length: count }, (_, i) => {
-      const s = new Sprite(new SpriteMaterial({ map: this.star, color, transparent: true, depthWrite: false })), a = (i / count) * Math.PI * 2;
-      s.position.copy(at); scene.add(s);
-      return { s, dir: new Vector3(0, (2 + Math.sin(a) * 4) * size, 0).addScaledVector(along, Math.cos(a) * 5 * size) };
-    });
-    this.add(430, (t) => parts.forEach(({ s, dir }) => { s.position.copy(at).addScaledVector(dir, easeOut(t)); s.scale.setScalar((1.6 * (1 - t) + 0.01) * size); s.material.opacity = 1 - t; }),
-      () => parts.forEach(({ s }) => { s.removeFromParent(); s.material.dispose(); }));
   }
 }
 

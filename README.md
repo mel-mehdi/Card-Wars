@@ -19,13 +19,15 @@ npm run import
 
 The importer looks for `../Card Wars/Card Wars_Data`; pass another path with `npm run import -- "path/to/Card Wars_Data"`.
 
-For the original 3D map, arenas, characters and creatures, also build `public/models/` once (293 files, about 40 MB; same Python packages and optional path):
+For the original 3D map, arenas, characters and creatures, also build `public/models/` once (295 files, about 40 MB; same Python packages and optional path):
 
 ```powershell
 npm run import:models
 ```
 
-Without it the 3D view still works, with standing cards on a plain table and a simple map.
+To rebuild only some of these files, add `--only` and the start of their names, for example `--only l_` for the heroes.
+
+Without these models the 3D view still works, with standing cards on a plain table and a simple map.
 
 **Do not publish `public/game/`, `public/models/` or `dist/`.** They contain art and text that belong to the original rights holders. Git ignores only `dist/`, so whatever is committed from the other two is as public as the repository and any site built from it.
 
@@ -38,6 +40,17 @@ Progress is also saved per browser and per address, so the hosted site and local
 ## 2D and 3D
 
 Every page and duel opens in 3D. **Settings > 3D graphics**, or the **3D** button in a duel, switches to the flat version at any time and is remembered. On the map, drag to move, scroll, pinch or use **+** and **-** to zoom, and pick a place at the bottom to jump there. On the other pages, drag the scene to turn it a little. The 3D code and models load only when they are needed. If a device cannot show 3D, the game continues in 2D.
+
+### How the 3D graphics work
+
+- **Picture** (`render.ts`): the scene is drawn with multisampled edges, then gets ambient occlusion, a glow for bright effects and a gentle colour finish. It measures the graphics time of each frame and lowers its own quality step by step when a device needs more than 14.5 ms.
+- **Light and materials** (`look.ts`): each place has its own sun, lamp or moon with real soft shadows. Creatures and heroes are shaded like cel drawings, rooms like painted wood and stone; water, plants, hit flashes and dissolving are small additions to those materials.
+- **Movement** (`motion.ts`): the original creature models only contain an idle and an entrance clip. Attacks, hits, blocks, floops, victory and defeat are made by turning the model's own bones on top of the idle clip. A creature's build (punch, swing, pounce, dive, lash, squash, stomp or cast) is read from its skeleton and card, with variants within each. Heroes use their original clips, blink and change faces.
+- **Effects** (`effects.ts`): one draw call for all particles, using the original effect pictures in `public/models/fx.webp`; also the dust, petals, snow or fireflies of a place.
+- **Surroundings** (`scenery.ts`): instanced grass, flowers, stones and crystals planted on the floor of each room.
+- **Cards** (`hand3d.ts`): the hand as solid cards that are dealt, tilt towards the cursor, lean while dragged and fly to their lane.
+
+With "reduce motion" set in the operating system, all of this movement is off.
 
 ## Online wars
 
@@ -60,7 +73,7 @@ Keys: `1`-`7` select a card, `E` ends the turn, `Space` stops the battle ring, `
 | `src/engine` | Rules, card effects and AI. No browser code, so both views share it. |
 | `src/meta` | Save game, rewards, decks, chests, forge |
 | `src/net` | Online duels: finding an opponent (`link.ts`), the relay for strict networks (`relay.ts`), messages and their checks (`wire.ts`), the shared duel (`session.ts`) |
-| `src/view` | Battle screen (2D board, text, hand and input), `board3d.ts` (3D duel), `stage3d.ts` (3D pages), `map3d.ts` (pop-up campaign map), `kit3d.ts` (shared 3D parts), card painting, layout, sound |
+| `src/view` | Battle screen (2D board, text, hand and input), `board3d.ts` (3D duel), `stage3d.ts` (3D pages), `map3d.ts` (pop-up campaign map), `kit3d.ts` (shared 3D parts), the graphics files described above, card painting, layout, sound |
 | `src/ui` | Menus and dialogs |
 | `tools` | Importers for card data and art, and for 3D models |
 

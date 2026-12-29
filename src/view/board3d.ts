@@ -1,16 +1,20 @@
-import {
-  AnimationMixer, Color, Group, LoopOnce, Mesh, MeshBasicMaterial, PerspectiveCamera, Plane, Raycaster, Scene, Vector2, Vector3, WebGLRenderer,
-  type AnimationAction, type AnimationClip, type PlaneGeometry,
-} from 'three';
+import { AnimationMixer, Box3, Color, Group, Mesh, MeshBasicMaterial, PerspectiveCamera, Plane, Raycaster, Scene, SkinnedMesh, Vector2, Vector3, type Object3D, type PlaneGeometry } from 'three';
 import { foeOf, type Battle } from '../engine/battle';
-import { LANES, type Card, type QuestDef, type Side } from '../engine/types';
-import { dpr, INK, roundRect, type Assets } from './assets';
+import { LANES, type Card, type CardDef, type Land, type QuestDef, type RingResult, type Side } from '../engine/types';
+import { INK, roundRect, TINT, type Assets } from './assets';
+import { air, Effects } from './effects';
+import { Hand3D } from './hand3d';
 import { applyPose, calm, dispose, ease, easeOut, fitPose, FLAT, GROUND, HALF_LANE, LAND_X, landscape, LANE_Z, Library, mixPose, paint, piece, seatLeader, shadow, Tweens, woodTable, type Pose } from './kit3d';
 import type { Rect } from './layout';
+import { rig, TIME, type Rig, type Skin } from './look';
+import { Hero, Puppet, type Mood } from './motion';
+import { Pipeline } from './render';
+import { dressPlace } from './scenery';
 
-export type Mood = 'play' | 'happy' | 'sad' | 'defeated';
-export type Move = 'lunge' | 'shake' | 'pop';
-interface Actor { uid: number; side: Side; lane: number; slot: Group; body: Group; turn: number; mixer: AnimationMixer | null; height: number; width: number }
+export type { Mood };
+/** What happened to a creature, for its reaction. */
+export type React = 'hit' | 'block' | 'counter' | 'heal' | 'buff' | 'debuff' | 'floop';
+interface Actor { uid: number; def: CardDef; side: Side; lane: number; slot: Group; puppet: Puppet | null; mixer: AnimationMixer | null; skin: Skin | null; height: number; width: number; depth: number; building: boolean; landed: boolean }
 
 const CREATURE_X = 6.4, BUILDING_X = 17.6, BOARD_X = 23;
 const sign = (side: Side): number => (side === 0 ? 1 : -1);
@@ -18,30 +22,39 @@ const sign = (side: Side): number => (side === 0 ? 1 : -1);
 /** The duel as a 3D scene. It only shows state: rules, input and text stay in BattleScreen. */
 export class Board3D {
   readonly canvas = document.createElement('canvas');
+  readonly hand: Hand3D;
+  readonly fx: Effects;
   /** Set when the graphics context is gone for good and the caller should go back to 2D. */
   onLost: (() => void) | null = null;
-  private renderer: WebGLRenderer;
+  private pipe: Pipeline; private light: Rig;
   private scene = new Scene();
   private camera = new PerspectiveCamera(36, 1, 2, 2400);
   private lib = new Library();
   private tweens = new Tweens();
-  private actors = new Map<string, Actor>();
+  private actors = new Map<string, Actor>(); private leaving = new Set<Actor>();
   private mixers = new Set<AnimationMixer>();
   private glows: Mesh<PlaneGeometry, MeshBasicMaterial>[][] = [[], []];
   private shades: Mesh[][] = [[], []];
-  private foe: { mixer: AnimationMixer; clips: Map<string, AnimationClip>; current: AnimationAction | null; stuck: boolean } | null = null;
+  private foe: Hero | null = null; private seat: { object: Object3D; y: number; x: number; top: number } | null = null;
   private W = 1; private H = 1; private view: Rect = { x: 0, y: 0, w: 1, h: 1 }; private portrait = false;
   private pose: Pose = { eye: new Vector3(40, 30, 0), at: new Vector3(), shift: new Vector2() };
   private from: Pose | null = null; private goal: Pose = this.pose; private moveStart = 0; private moveLength = 1;
   private focused: { lane: number; right: boolean } | null = null;
+  /** Camera movement on top of its place: a shake that dies away, a push towards the action, and the player's own zoom. */
+  private shake = 0; private push = { now: 0, goal: 0, at: new Vector3() }; private zoom = { now: 0, goal: 0, at: new Vector3() }; private nudged = false;
+  private over = false; private freeze = 0; private lastHit: { power: number; crit: boolean } = { power: 1, crit: false };
   private last = 0;
 
   constructor(private art: Assets, private battle: Battle, private quest: QuestDef) {
     this.canvas.className = 'board scene';
-    this.renderer = new WebGLRenderer({ canvas: this.canvas, antialias: true, powerPreference: 'low-power' });
+    this.pipe = new Pipeline(this.canvas);
+    this.light = rig(this.scene, quest.place, this.pipe.shadowSize);
+    this.pipe.onTier = () => { this.light.resize(this.pipe.shadowSize); this.pipe.size(this.W, this.H); };
     this.canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); if (!this.lib.dead) this.onLost?.(); });
     this.scene.background = new Color('#33223d');
-    const frame = paint(256, 128, (g) => { g.lineWidth = 12; g.strokeStyle = '#fff'; roundRect(g, 8, 8, 240, 112, 16); g.stroke(); g.globalAlpha = 0.2; g.fillStyle = '#fff'; g.fill(); });
+    this.hand = new Hand3D(art);
+    this.fx = new Effects(this.scene, this.lib);
+    const frame = paint(256, 128, (g) => { g.lineWidth = 9; g.strokeStyle = '#fff'; g.shadowColor = '#fff'; g.shadowBlur = 16; roundRect(g, 14, 14, 228, 100, 14); g.stroke(); g.stroke(); g.shadowBlur = 0; g.globalAlpha = 0.16; g.fillStyle = '#fff'; g.fill(); });
     for (const side of [0, 1] as Side[]) for (let lane = 0; lane < LANES; lane++) {
       const plane = (material: MeshBasicMaterial, y: number) => {
         const m = new Mesh(FLAT, material);
@@ -58,6 +71,7 @@ export class Board3D {
   /** Resolves once the table is set. Cards that are not in play yet keep loading behind it. */
   async load(): Promise<void> {
     await this.lib.open();
+    this.fx.open();
     const { players } = this.battle;
     await Promise.all([this.arena(), this.opponent(), ...players.flatMap((p, side) => p.lanes.map((l, i) => landscape(this.lib, this.art, this.scene, side === 0, i, l.land)))]);
     if (this.lib.dead) return;
@@ -77,33 +91,30 @@ export class Board3D {
       if (loop) { const mixer = new AnimationMixer(p!.object); mixer.clipAction(loop).play(); mixer.update(0); this.mixers.add(mixer); }
     }
     if (!done[0] && !lib.dead) scene.add(woodTable());
+    if (lib.dead) return;
+    if (!calm.matches) scene.add(air(this.quest.place));
+    if (done[1]) dressPlace(scene, done[1].object, this.quest.place);
   }
   private async opponent(): Promise<void> {
     const p = await seatLeader(this.lib, this.scene, this.quest.leader, this.lib.index?.arenas[this.quest.place]?.[2]);
     if (!p) return;
-    this.foe = { mixer: new AnimationMixer(p.object), clips: new Map(p.model.clips.map((c) => [c.name, c])), current: null, stuck: false };
-    this.mixers.add(this.foe.mixer);
-    this.foe.mixer.addEventListener('finished', () => { if (!this.foe!.stuck) this.act('idle'); });
-    this.act('idle');
-    this.foe.mixer.update(0);
+    this.foe = new Hero(p.object, p.model.clips, p.file);
+    this.foe.update(0.4); // the first key of some clips is a folded pose
+    p.object.updateMatrixWorld(true);
+    let head: Object3D | undefined; p.object.traverse((o) => { if (/^Puppet_Head$/i.test(o.name)) head = o; if (o instanceof SkinnedMesh) o.skeleton.update(); });
+    const box = new Box3().setFromObject(p.object, true), neck = head ? new Vector3().setFromMatrixPosition(head.matrixWorld) : new Vector3(-60, box.max.y, 0);
+    this.seat = { object: p.object, y: p.object.position.y, x: neck.x, top: Math.min(box.max.y, neck.y + 14) };
+    this.lower();
   }
-  private act(name: string): void {
-    const f = this.foe, clip = f?.clips.get(name);
-    if (!f || !clip) return;
-    const next = f.mixer.clipAction(clip);
-    if (next === f.current) return;
-    next.reset();
-    if (name !== 'idle') { next.setLoop(LoopOnce, 1); next.clampWhenFinished = true; }
-    next.play();
-    if (f.current) next.crossFadeFrom(f.current, 0.25, false);
-    f.current = next;
+  /** Very tall opponents slide down in their chair until the picture shows their face. */
+  private lower(): void {
+    const s = this.seat; if (!s) return;
+    const now = this.pose; this.apply(this.goal);
+    let down = 0; while (down < 46 && this.project(s.x, s.top - down, 0)[1] < -16) down += 0.5;
+    s.object.position.y = s.y - down; this.apply(now);
   }
   /** Lets the seated opponent react. */
-  mood(m: Mood): void {
-    if (!this.foe || this.foe.stuck || calm.matches) return;
-    this.act(m);
-    if (m === 'defeated') this.foe.stuck = true;
-  }
+  mood(m: Mood): void { this.foe?.mood(m); }
 
   // ---- pieces ----
   /** Adds and removes pieces until the scene matches the battle. */
@@ -111,7 +122,7 @@ export class Board3D {
     const wanted = new Map<string, { card: Card; side: Side; lane: number }>();
     this.battle.players.forEach((p, s) => p.lanes.forEach((l, lane) => {
       const side = s as Side;
-      if (l.creature) wanted.set(`${side}${lane}`, { card: l.creature, side, lane });
+      if (l.creature) { wanted.set(`${side}${lane}`, { card: l.creature, side, lane }); const a = this.actors.get(`${side}${lane}`); if (a?.puppet && a.uid === l.creature.uid) a.puppet.tired = l.creature.flooped; }
       if (l.building) wanted.set(`${side}${lane}b`, { card: l.building, side, lane });
       this.shades[side][lane].visible = l.disabled;
     }));
@@ -119,54 +130,151 @@ export class Board3D {
     for (const [key, w] of wanted) if (!this.actors.has(key)) void this.enter(key, w.card, w.side, w.lane, quiet);
   }
   private async enter(key: string, card: Card, side: Side, lane: number, quiet: boolean): Promise<void> {
-    const slot = new Group();
-    slot.position.set(sign(side) * (key.endsWith('b') ? BUILDING_X : CREATURE_X), GROUND, LANE_Z[lane]);
+    const slot = new Group(), building = key.endsWith('b'), fresh = !quiet && !calm.matches;
+    slot.position.set(sign(side) * (building ? BUILDING_X : CREATURE_X), GROUND, LANE_Z[lane]);
     this.scene.add(slot);
-    const actor: Actor = { uid: card.uid, side, lane, slot, body: new Group(), turn: 0, mixer: null, height: 6, width: 5 };
+    const actor: Actor = { uid: card.uid, def: card.def, side, lane, slot, puppet: null, mixer: null, skin: null, height: 6, width: 5, depth: 4, building, landed: !fresh };
     this.actors.set(key, actor);
-    const p = await piece(this.lib, this.art, card.def, !quiet, true), { body } = p;
-    if (this.lib.dead || !slot.parent) return;
+    // The card travels from the hand to its landscape while the model gets ready.
+    const flight = fresh ? this.hand.deliver(card.uid, card.def, side, () => this.project(slot.position.x, GROUND + 2.5, slot.position.z)) : Promise.resolve();
+    const [p] = await Promise.all([piece(this.lib, this.art, card.def, fresh, true), flight]), { body } = p;
+    if (this.lib.dead || !slot.parent || !this.actors.has(key) || this.actors.get(key) !== actor) return;
     // Models face the other side of the table; standing cards face the player so they can be read.
-    actor.turn = body.rotation.y = ((p.real ? -sign(side) : 1) * Math.PI) / 2;
-    actor.body = body; actor.height = p.height; actor.width = p.width; actor.mixer = p.mixer;
-    if (p.mixer) this.mixers.add(p.mixer);
-    slot.add(shadow(Math.max(3, p.depth * 1.5), p.width * 1.15), body);
-    if (quiet || calm.matches) return;
-    this.tweens.add(420, (t) => { const k = easeOut(t); body.scale.setScalar(0.2 + 0.8 * k); body.position.y = (1 - k) * 9; }, () => this.tweens.burst(this.scene, slot.position, '#fff3c4', 5));
+    const turn = ((p.real ? -sign(side) : 1) * Math.PI) / 2;
+    body.rotation.y = turn;
+    Object.assign(actor, { landed: true, height: p.height, width: p.width, depth: p.depth, mixer: p.mixer, skin: p.skin }); this.nudged = true;
+    slot.add(body);
+    if (this.pipe.tier < 2 || !p.real) slot.add(shadow(Math.max(3, p.depth * 1.5), p.width * 1.15));
+    actor.puppet = new Puppet(body, p.model ?? body, card.def.id, p.height, p.width, turn, building || !p.model, p.model || side === 1 ? 1 : -1);
+    const land = this.landAt(side, lane);
+    actor.puppet.onBeat = (b) => this.beat(actor, b, land);
+    if (!building) actor.puppet.tired = !!this.battle.creatureAt(side, lane)?.flooped;
+    if (!fresh) return;
+    const { skin } = p, color = TINT[card.def.faction], big = Math.min(1.35, 0.75 + Math.max(p.width, p.depth) / 16);
+    this.fx.summon(slot.position, color, this.landAt(side, lane), big);
+    this.thump(slot.position, 0.35, 0.05);
+    if (skin) { skin.gone.value = 1; this.tweens.add(building ? 900 : 620, (t) => { skin.gone.value = t >= 1 ? 0 : 1 - easeOut(t); }); }
+    if (building) this.tweens.add(720, (t) => { const k = easeOut(Math.min(1, t * 1.25)); slot.position.y = GROUND - (1 - k) * p.height * 0.8; slot.position.z = LANE_Z[lane] + Math.sin(t * 60) * 0.12 * (1 - t); }, () => { slot.position.y = GROUND; slot.position.z = LANE_Z[lane]; this.fx.ground(slot.position, this.landAt(side, lane), 1.2, 8); });
+    else { actor.puppet?.play('arrive'); this.glance(LANE_Z[lane]); }
+  }
+  private landAt(side: Side, lane: number): Land { return this.battle.players[side].lanes[lane].land; }
+  private beat(a: Actor, b: 'step' | 'land' | 'swing' | 'cast', land: Land): void {
+    const at = this.middle(a), big = a.puppet?.weight ?? 1;
+    if (b === 'swing' && a.puppet?.build !== 'cast') this.fx.trail(() => (a.slot.parent ? this.middle(a) : null), TINT[a.def.faction], a.height * 0.3);
+    if (b === 'land') { this.fx.ground(at, land, 0.7 + big * 0.45, 7); this.thump(at, 0.3 * big, 0); }
+    if (b === 'step') this.fx.ground(at, land, 0.55, 3);
   }
   private leave(a: Actor): void {
     const gone = () => {
-      a.slot.removeFromParent();
-      if (a.mixer) { a.mixer.stopAllAction(); this.mixers.delete(a.mixer); }
+      this.leaving.delete(a); a.slot.removeFromParent();
+      if (a.mixer) a.mixer.stopAllAction();
+      a.slot.traverse((o) => { if (o instanceof Mesh && a.skin) (o.material as MeshBasicMaterial).dispose(); });
     };
-    if (calm.matches) { gone(); return; }
-    this.tweens.burst(this.scene, a.slot.position.clone().setY(GROUND + a.height * 0.5), '#ffffff', 9);
-    this.tweens.add(460, (t) => { a.body.scale.setScalar(Math.max(0.01, 1 - t * t)); a.body.rotation.y = a.turn + t * 5; a.body.position.y = t * 2.5; }, gone);
+    if (calm.matches || !a.slot.children.length) { gone(); return; }
+    this.leaving.add(a);
+    const { skin } = a, color = TINT[a.def.faction], where = a.slot.position.clone();
+    if (a.building || !a.puppet) {
+      this.fx.after(0.12, () => this.fx.vanish(where, color, a.height, true)); this.thump(where, 0.8, 0);
+      this.tweens.add(700, (t) => { a.slot.position.y = GROUND - ease(t) * a.height * 0.7; a.slot.position.z = where.z + Math.sin(t * 70) * 0.3 * (1 - t); a.slot.rotation.z = t * 0.12; if (skin) skin.gone.value = Math.max(0, t * 1.6 - 0.6); }, gone);
+      return;
+    }
+    a.puppet.play('die');
+    this.tweens.add(1150, (t) => { if (skin) { skin.gone.value = ease(Math.max(0, (t - 0.42) / 0.58)); skin.flash.value = Math.max(0, 0.75 - t * 5); } }, gone);
+    this.fx.after(0.62, () => this.fx.vanish(this.middle(a).setY(GROUND), color, a.height * 0.7, false));
   }
-  /** Plays a movement for a creature. An undefended attack runs all the way to the opponent. */
-  move(side: Side, lane: number, kind: Move): void {
+  private middle(a: Actor, k = 0.5): Vector3 { const b = a.slot.children[0]?.position; return a.slot.position.clone().add(new Vector3(b?.x ?? 0, (b?.y ?? 0) + a.height * k, b?.z ?? 0)); }
+
+  // ---- action ----
+  /** Starts an attack and returns how many milliseconds pass until it lands. */
+  attack(side: Side, lane: number, hit: RingResult, guard: RingResult): number {
+    const a = this.actors.get(`${side}${lane}`), target = this.actors.get(`${foeOf(side)}${lane}`);
+    if (!a?.puppet || calm.matches) return 150;
+    const { puppet } = a, blocked = !!target && guard !== 'miss', crit = hit === 'crit', gap = target ? CREATURE_X * 2 - (a.depth + target.depth) * 0.36 : CREATURE_X * 2 + 4.5;
+    puppet.play(hit === 'miss' ? 'miss' : 'attack', Math.max(2.5, gap));
+    this.lastHit = { power: Math.min(2, 0.8 * puppet.weight + (crit ? 0.6 : 0.15)), crit };
+    const at = new Vector3(-sign(side) * 3, GROUND + 3, LANE_Z[lane]);
+    this.push.goal = crit ? 0.13 : 0.075; this.push.at.copy(at); this.glance(LANE_Z[lane]);
+    if (puppet.build === 'cast' && hit !== 'miss') {
+      const to = target ? this.middle(target, 0.55) : new Vector3(-sign(side) * 21, GROUND + 5, LANE_Z[lane]);
+      this.fx.after(puppet.contact * 0.62, () => this.fx.bolt(this.middle(a, 0.75).add(new Vector3(-sign(side) * a.depth * 0.5, 0, 0)), to, TINT[a.def.faction], puppet.contact * 0.36));
+    }
+    this.fx.after(puppet.contact, () => {
+      this.push.goal = 0;
+      if (hit === 'miss') return;
+      this.freeze = crit ? 0.11 : 0.055;
+      const spot = target ? this.middle(target, 0.52).add(new Vector3(sign(side) * target.depth * 0.3, 0, 0)) : new Vector3(-sign(side) * 20, GROUND + 4.5, LANE_Z[lane]);
+      if (!blocked) { this.fx.impact(spot, TINT[a.def.faction], this.lastHit.power, crit); this.thump(spot, 0.55 * this.lastHit.power + (crit ? 0.7 : 0), 0); }
+      if (!target) for (const other of this.actors.values()) if (other.side !== side && !other.building) other.puppet?.look(null);
+    });
+    return puppet.contact * 1000;
+  }
+  /** A creature answers what just happened to it. */
+  react(side: Side, lane: number, kind: React): void {
     const a = this.actors.get(`${side}${lane}`);
     if (!a || calm.matches) return;
-    const { body } = a, reach = this.actors.has(`${foeOf(side)}${lane}`) ? 7.5 : 15, rest = () => { body.position.set(0, 0, 0); };
-    if (kind === 'lunge') this.tweens.add(520, (t) => { const k = t < 0.32 ? easeOut(t / 0.32) : 1 - ease((t - 0.32) / 0.68); body.position.x = -sign(side) * reach * k; body.position.y = Math.sin(Math.min(1, t / 0.32) * Math.PI) * 2.4; }, rest);
-    if (kind === 'shake') { this.tweens.burst(this.scene, a.slot.position.clone().add(new Vector3(1.5, a.height * 0.55, 0)), '#ffcf33', 7); this.tweens.add(340, (t) => { body.position.z = Math.sin(t * 28) * 0.8 * (1 - t); body.position.x = sign(side) * Math.sin(t * Math.PI) * 1.4; }, rest); }
-    if (kind === 'pop') this.tweens.add(620, (t) => { body.position.y = Math.sin(t * Math.PI) * 3; body.rotation.y = a.turn + ease(t) * Math.PI * 2; }, () => { body.position.y = 0; body.rotation.y = a.turn; });
+    const at = this.middle(a, 0.55), { skin, puppet } = a, color = TINT[a.def.faction];
+    const flash = (c: string, k = 0.85, ms = 240) => { if (!skin) return; skin.tint.value.set(c); this.tweens.add(ms, (t) => { skin.flash.value = k * (1 - t) ** 2; }); };
+    if (kind === 'hit') { flash('#ffffff'); puppet?.play('hit'); }
+    if (kind === 'block' || kind === 'counter') { flash('#8fd8ff', 0.5); puppet?.play('block'); this.fx.shield(at.add(new Vector3(-sign(side) * a.depth * 0.6, 0, 0)), kind === 'counter'); this.thump(at, kind === 'counter' ? 0.8 : 0.4, 0); }
+    if (kind === 'heal') { flash('#9dff9a', 0.5, 500); this.fx.heal(at); }
+    if (kind === 'buff' || kind === 'debuff') { flash(kind === 'buff' ? '#ffe98a' : '#b98aff', 0.45, 450); this.fx.power(at, kind === 'buff'); }
+    if (kind === 'floop') { puppet?.play('floop'); this.fx.floop(at, color, a.height); flash('#fff3b0', 0.4, 700); this.push.at.copy(at); this.push.goal = 0.06; this.fx.after(0.8, () => { this.push.goal = 0; }); this.glance(LANE_Z[lane]); }
   }
+  /** A hero loses health. */
+  wound(side: Side): void {
+    if (calm.matches) return;
+    if (side === 1) { this.mood('sad'); this.fx.stamp(new Vector3(-52, 6, 0), 'burst', '#ff6b5e', 8, 24, 0.35, { alpha: 0.7, bright: 1.4 }); this.thump(new Vector3(), 0.6, 0); }
+    else { this.mood('happy'); this.thump(new Vector3(), 1.5, 0); }
+  }
+  cast(card: CardDef, side: Side): void {
+    if (calm.matches) return;
+    const at = new Vector3(-sign(side) * -4, GROUND + 6, 0), color = TINT[card.faction];
+    this.nudged = true;
+    void this.hand.showSpell(card, side, () => { this.nudged = true; this.fx.spell(at, color); this.thump(at, 0.8, 0); });
+  }
+  /** The end of the duel: creatures cheer or hang their heads, and the camera moves in on the opponent. */
+  finale(won: boolean): void {
+    this.focused = null; this.over = true; this.mood(won ? 'defeated' : 'happy');
+    if (calm.matches) return;
+    for (const a of this.actors.values()) if (!a.building) a.puppet?.play((a.side === 0) === won ? 'cheer' : 'slump');
+    this.fx.finale(won);
+    this.travel({ eye: this.goal.eye.clone().lerp(new Vector3(-20, 14, 0), 0.34), at: this.goal.at.clone().lerp(new Vector3(-50, 6, 0), 0.6), shift: this.goal.shift }, 1600);
+  }
+  private glance(z: number): void {
+    this.foe?.look(-z);
+    for (const a of this.actors.values()) a.puppet?.look((z - LANE_Z[a.lane]) * sign(a.side));
+    this.fx.after(1.5, () => { this.foe?.look(null); for (const a of this.actors.values()) a.puppet?.look(null); });
+  }
+  private thump(_at: Vector3, power: number, freeze: number): void { if (calm.matches) return; this.shake = Math.min(1.8, Math.max(this.shake, power)); this.freeze = Math.max(this.freeze, freeze); }
 
   // ---- camera ----
   resize(w: number, h: number, view: Rect, portrait: boolean): void {
     this.W = w; this.H = h; this.view = view; this.portrait = portrait;
-    this.renderer.setPixelRatio(dpr());
-    this.renderer.setSize(w, h, false);
+    this.pipe.size(w, h); this.hand.size(w, h);
     this.goal = this.wanted(); this.from = null;
     this.apply(this.goal);
+    if (!this.focused) this.lower();
+  }
+  private travel(to: Pose, length: number, from = this.pose): void { this.from = from; this.goal = to; this.moveStart = performance.now(); this.moveLength = calm.matches ? 1 : length; }
+  /** Opens on the opponent's face, then settles over the table. */
+  intro(): void {
+    if (calm.matches || !this.foe) return;
+    const z = 15, start: Pose = { eye: new Vector3(-22, 13, z), at: new Vector3(-62, 5, -2), shift: this.goal.shift.clone() };
+    this.travel(this.goal, 2100, start);
+    this.apply(start);
+    this.foe.mood('happy');
   }
   /** Moves in on one lane for the battle ring; null returns to the whole table. */
   focus(lane: number | null, ringOnRight = false): void {
     if (lane === (this.focused?.lane ?? null)) return;
     this.focused = lane === null ? null : { lane, right: ringOnRight };
-    this.from = this.pose;
-    this.goal = this.wanted(); this.moveStart = performance.now(); this.moveLength = calm.matches ? 1 : 480;
+    if (lane !== null) this.zoom.goal = 0;
+    this.travel(this.wanted(), 620);
+  }
+  /** The player's own zoom, 0 to 1, towards a point on the screen. */
+  zoomBy(step: number, x: number, y: number): void {
+    const before = this.zoom.goal; this.zoom.goal = this.focused ? 0 : Math.max(0, Math.min(1, before + step));
+    const hit = this.ground(x, y); if (hit && (before < 0.02 || step > 0)) this.zoom.at.lerp(hit.clampLength(0, 20), before < 0.02 ? 1 : 0.35);
   }
   private wanted(): Pose {
     const { view, portrait } = this, points: Vector3[] = [], f = this.focused;
@@ -178,11 +286,21 @@ export class Board3D {
     for (const z of [21.6, -21.6]) points.push(new Vector3(BOARD_X, GROUND, z), new Vector3(-BOARD_X, GROUND, z), new Vector3(-BOARD_X, 5, z));
     return fit(new Vector3(1, portrait ? 0.85 : 0.44, 0), view);
   }
-  private apply(p: Pose): void { this.pose = p; applyPose(this.camera, p, this.W, this.H); }
+  /** Puts the camera at a pose plus shake, push and zoom. */
+  private apply(p: Pose): void {
+    this.pose = p;
+    const eye = p.eye.clone(), at = p.at.clone(), { push, zoom } = this;
+    if (zoom.now > 0.001) { eye.lerp(zoom.at, zoom.now * 0.42); at.lerp(zoom.at, zoom.now * 0.75); }
+    if (push.now > 0.001) { eye.lerp(push.at, push.now); at.lerp(push.at, push.now * 1.6); }
+    if (this.shake > 0.01) { const t = performance.now() / 1000, s = this.shake * this.shake * 0.5; eye.add(new Vector3(Math.sin(t * 61) * s * 0.4, Math.sin(t * 73 + 1) * s, Math.sin(t * 57 + 2) * s)); at.add(new Vector3(0, Math.sin(t * 67) * s * 0.5, Math.cos(t * 71) * s * 0.5)); }
+    applyPose(this.camera, { eye, at, shift: p.shift }, this.W, this.H);
+  }
   private project(x: number, y: number, z: number): [number, number] {
     const p = new Vector3(x, y, z).project(this.camera);
     return [((p.x + 1) / 2) * this.W, ((1 - p.y) / 2) * this.H];
   }
+  /** False while a creature's card is still on its way to the lane. */
+  landed(side: Side, lane: number): boolean { return !this.over && (this.actors.get(`${side}${lane}`)?.landed ?? true); }
   /** Screen position for text at a creature's middle. */
   centre(side: Side, lane: number): [number, number] { return this.project(sign(side) * CREATURE_X, GROUND + (this.actors.get(`${side}${lane}`)?.height ?? 5) * 0.6, LANE_Z[lane]); }
   /** Screen position and width for a creature's attack and defense label: in front of ours, above theirs so it hides nothing. */
@@ -192,6 +310,11 @@ export class Board3D {
   }
 
   // ---- input ----
+  private ground(x: number, y: number): Vector3 | null {
+    const ray = new Raycaster(), hit = new Vector3();
+    ray.setFromCamera(new Vector2((x / this.W) * 2 - 1, 1 - (y / this.H) * 2), this.camera);
+    return ray.ray.intersectPlane(new Plane(new Vector3(0, 1, 0), -GROUND), hit);
+  }
   /** Lane under a point. `ground` ignores standing pieces, for dropping cards. */
   pick(x: number, y: number, ground = false): { side: Side; lane: number } | null {
     if (!ground) {
@@ -202,42 +325,63 @@ export class Board3D {
       }
       if (best) return { side: best.side, lane: best.lane };
     }
-    const ray = new Raycaster(), hit = new Vector3();
-    ray.setFromCamera(new Vector2((x / this.W) * 2 - 1, 1 - (y / this.H) * 2), this.camera);
-    if (!ray.ray.intersectPlane(new Plane(new Vector3(0, 1, 0), -GROUND), hit) || Math.abs(hit.x) > BOARD_X + 1) return null;
+    const hit = this.ground(x, y);
+    if (!hit || Math.abs(hit.x) > BOARD_X + 1) return null;
     const lane = LANE_Z.findIndex((z) => Math.abs(hit.z - z) <= HALF_LANE + 0.3);
     return lane < 0 ? null : { side: hit.x >= 0 ? 0 : 1, lane };
   }
-  highlight(tiles: { side: Side; lane: number; color: string }[]): void {
+  private lit: { mesh: Mesh<PlaneGeometry, MeshBasicMaterial>; color: Color; hot: boolean }[] = [];
+  /** `over` is the lane under the pointer, which glows brighter. */
+  highlight(tiles: { side: Side; lane: number; color: string }[], over: { side: Side; lane: number } | null = null): void {
     for (const row of this.glows) for (const g of row) g.visible = false;
-    for (const { side, lane, color } of tiles) { const g = this.glows[side][lane]; g.visible = true; g.material.color.set(color); }
+    this.lit = tiles.map(({ side, lane, color }) => { const mesh = this.glows[side][lane]; mesh.visible = true; return { mesh, color: new Color(color), hot: over?.side === side && over.lane === lane }; });
   }
 
   // ---- drawing ----
   /** True while something other than idle animation is moving. */
-  get busy(): boolean { return this.tweens.active || this.from !== null; }
+  get busy(): boolean { return this.tweens.active || this.from !== null || this.nudged || this.fx.active || this.hand.active; }
+  /** Milliseconds to leave between idle frames: every frame where the graphics chip copes, half of them on weak ones. */
+  get rest(): number { return this.pipe.tier ? 12 : 31; }
   /** Draws one frame. Returns true when projected positions changed. */
   render(now: number): boolean {
-    const dt = Math.min(0.1, (now - this.last) / 1000); this.last = now;
+    const real = Math.min(0.1, (now - this.last) / 1000); this.last = now;
+    // Blows stop time for a blink, which gives them weight.
+    const dt = this.freeze > 0 ? real * 0.08 : real; this.freeze = Math.max(0, this.freeze - real);
+    TIME.value += calm.matches ? 0 : real;
     let moved = false;
     if (this.from) {
       const t = Math.min(1, (now - this.moveStart) / this.moveLength);
-      this.apply(mixPose(this.from, this.goal, ease(Math.max(0, t))));
+      this.pose = mixPose(this.from, this.goal, ease(Math.max(0, t)));
       if (t >= 1) this.from = null;
       moved = true;
     }
-    if (!calm.matches) for (const m of this.mixers) m.update(dt);
+    const { push, zoom } = this, glide = (v: { now: number; goal: number }, speed: number) => { const d = v.goal - v.now; v.now = Math.abs(d) < 0.002 ? v.goal : v.now + d * (1 - Math.exp(-speed * real)); return d !== 0; };
+    const nudged = [glide(push, 9), glide(zoom, 8), this.shake > 0.01].some(Boolean);
+    this.shake = this.shake > 0.01 ? this.shake * Math.exp(-6.5 * real) : 0;
+    if (nudged || this.nudged) moved = true;
+    this.nudged = nudged;
+    if (moved) this.apply(this.pose);
+    if (!calm.matches) {
+      for (const m of this.mixers) m.update(dt);
+      for (const a of [...this.actors.values(), ...this.leaving]) {
+        a.mixer?.update(dt * (a.puppet?.tired ? 0.55 : 1)); a.puppet?.update(dt);
+        if (a.skin) { const goal = a.puppet?.tired ? 0.5 : 0; a.skin.dim.value += (goal - a.skin.dim.value) * Math.min(1, real * 5); }
+      }
+      this.foe?.update(dt);
+    }
     this.tweens.run(now);
-    const pulse = calm.matches ? 1 : 0.72 + 0.28 * Math.sin(now / 190);
-    for (const row of this.glows) for (const g of row) if (g.visible) g.material.opacity = pulse;
-    this.renderer.render(this.scene, this.camera);
+    this.fx.update(dt, real);
+    const beat = calm.matches ? 1 : 0.78 + 0.22 * Math.sin(now / 210);
+    for (const { mesh, color, hot } of this.lit) { mesh.material.color.copy(color).multiplyScalar(hot ? 2.3 : 1.25 + beat * 0.3); mesh.material.opacity = hot ? 1 : beat; }
+    this.hand.update(real);
+    this.pipe.render(this.scene, this.camera, this.hand.visible ? this.hand : null);
     return moved;
   }
   destroy(): void {
     this.lib.dispose();
+    this.hand.dispose();
     dispose(this.scene);
-    this.renderer.dispose();
-    this.renderer.forceContextLoss();
+    this.pipe.dispose();
     this.canvas.remove();
   }
 }

@@ -1,10 +1,14 @@
 import {
-  AnimationMixer, CircleGeometry, Color, CylinderGeometry, Fog, Group, LoopOnce, Mesh, MeshBasicMaterial, PerspectiveCamera, Plane, PlaneGeometry, Raycaster, RingGeometry, Scene, Vector2, Vector3, WebGLRenderer,
+  AnimationMixer, CircleGeometry, Color, CylinderGeometry, Fog, Group, LoopOnce, Mesh, MeshBasicMaterial, PerspectiveCamera, Plane, PlaneGeometry, Raycaster, RingGeometry, Scene, ShadowMaterial, Vector2, Vector3, WebGLRenderer,
   type AnimationClip, type Object3D,
 } from 'three';
 import type { CardDef, Land } from '../engine/types';
 import { dpr, INK, label, roundRect, TINT, type Assets } from './assets';
 import { clouds, HAZE, mapLand, type MapLand } from './map3d';
+import { air, Effects } from './effects';
+import { rig, solid, TIME, type Rig } from './look';
+import { Hero, Puppet } from './motion';
+import { Pipeline } from './render';
 import { applyPose, basic, calm, cardMesh, dispose, ease, easeOut, fitPose, GROUND, LAND_X, landscape, LANE_Z, Library, mixPose, paint, piece, seatLeader, shadow, Tweens, woodTable, type Pose } from './kit3d';
 
 export interface Pin { id: number; art: string; open: boolean; next: boolean; stars: number; place: string; button: HTMLElement }
@@ -17,7 +21,9 @@ export type View =
   | { page: 'online'; leader: string; rival: string | null };
 type Page = View['page'];
 interface Token { pin: Pin; group: Group; coin: Group; look: string; at: Vector3; stand: Object3D; size: number }
-interface Diorama { scene: Scene; mixers: AnimationMixer[]; points: Vector3[]; dir: Vector3; low: number; leader?: string; ready: Promise<void> }
+/** Anything that moves by itself. */
+interface Mover { update(dt: number): unknown }
+interface Diorama { scene: Scene; fx: Effects; light: Rig; mixers: Mover[]; points: Vector3[]; dir: Vector3; low: number; leader?: string; ready: Promise<void> }
 interface Chest { object: Object3D; mixer: AnimationMixer; clips: AnimationClip[] }
 export type ChestKind = 'Normal' | 'Premium';
 
@@ -31,13 +37,23 @@ const LOCALS: Record<string, string[]> = {
   Cave: ['ghostlytree', 'ghostbull', 'mausoleum'], Ice: ['igloo', 'iceicebaby', 'snowball'], Sand: ['sandpyramid', 'cactusthug', 'sandsphinx'], DarkForest: ['treeevil', 'vampbaldman', 'treeofugliness'],
 };
 
+/** A creature on show: its clip, its own movements, and now and then a little performance. */
+function performer(puppet: Puppet, mixer: AnimationMixer | null): Mover {
+  let wait = 2 + Math.random() * 9;
+  return { update(dt) { mixer?.update(dt); if ((wait -= dt) < 0) { wait = 6 + Math.random() * 10; puppet.play(Math.random() < 0.5 ? 'floop' : 'cheer'); } puppet.update(dt); } };
+}
+/** Which way a page's camera looks and how much of it gets real shadows. */
+const LIGHTS: Record<Page, { turn: number; reach: number; at: Vector3 }> = {
+  map: { turn: Math.PI / 2, reach: 60, at: v(0, 0, 0) }, deck: { turn: 0, reach: 46, at: v(-14, 0, 0) }, shop: { turn: 0, reach: 34, at: v(0, 0, 0) }, forge: { turn: 0, reach: 32, at: v(0, 0, 0) }, settings: { turn: Math.PI / 2, reach: 96, at: v(0, -10, 0) }, online: { turn: Math.PI / 2, reach: 96, at: v(0, -10, 0) },
+};
+
 /** One 3D scene behind the menu pages. Pages describe what to show; text and controls stay in HTML above it. */
 export class Stage3D {
   readonly canvas = document.createElement('canvas');
   onLost: (() => void) | null = null;
   /** Called when the campaign place in the middle of the map changes. */
   onPlace: ((place: string) => void) | null = null;
-  private renderer: WebGLRenderer;
+  private pipe: Pipeline;
   private camera = new PerspectiveCamera(36, 1, 2, 2400);
   private lib = new Library();
   private tweens = new Tweens();
@@ -54,13 +70,14 @@ export class Stage3D {
   // Map
   private tokens = new Map<number, Token>(); private mapAt = v(0, 0, 0); private zoom = 66; private land: MapLand | null = null; private sky: ReturnType<typeof clouds> | null = null; private place = ''; private livened = new Set<string>(); private dwellers: Vector3[] = [];
   // Deck and forge
-  private lands = new Map<number, { land: string; object: Object3D | null }>(); private cast = new Map<string, { id: string; group: Group; mixer: AnimationMixer | null }>(); private leader = ''; private seated: { object: Object3D; mixer: AnimationMixer } | null = null;
+  private lands = new Map<number, { land: string; object: Object3D | null }>(); private cast = new Map<string, { id: string; group: Group; mixer: Mover | null }>(); private leader = ''; private seated: { object: Object3D; mixer: Mover } | null = null;
   private chests: Partial<Record<ChestKind, Chest>> = {};
 
   constructor(private art: Assets) {
     this.canvas.className = 'stage';
     this.canvas.setAttribute('aria-hidden', 'true');
-    this.renderer = new WebGLRenderer({ canvas: this.canvas, antialias: true, powerPreference: 'low-power' });
+    this.pipe = new Pipeline(this.canvas);
+    this.pipe.onTier = () => { this.pipe.size(this.W, this.H); for (const s of this.sets.values()) s.light.resize(this.pipe.shadowSize); };
     this.canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); if (!this.lib.dead) this.onLost?.(); });
     this.resizer.observe(this.canvas);
   }
@@ -78,7 +95,9 @@ export class Stage3D {
     if (!set) {
       const scene = new Scene();
       scene.background = new Color('#33223d');
-      set = { scene, mixers: [], points: [], dir: v(1, 0.4, 0), low: 0.35, ready: Promise.resolve() };
+      const { turn, reach, at } = LIGHTS[view.page], fx = new Effects(scene, this.lib);
+      fx.open();
+      set = { scene, fx, light: rig(scene, view.page === 'online' ? 'Cave' : view.page === 'map' ? 'Picnic' : 'TreeFort', this.pipe.shadowSize, reach, at, turn), mixers: [], points: [], dir: v(1, 0.4, 0), low: 0.35, ready: Promise.resolve() };
       this.sets.set(view.page, set);
       set.leader = seats;
       set.ready = this.build(view, set);
@@ -97,6 +116,7 @@ export class Stage3D {
     if (view.page === 'map') { await this.map(set, view.pins); return; }
     const [table] = await Promise.all([this.lib.place(scene, room[1]), this.lib.place(scene, room[0])]);
     if (!table) scene.add(woodTable());
+    if (!calm.matches) scene.add(air(view.page === 'online' ? 'Cave' : 'TreeFort'));
     if (view.page === 'deck') {
       await this.lib.place(scene, 'a_board', (o) => { o.rotation.y = Math.PI; });
       set.points = [v(3, GROUND, 21), v(3, GROUND, -21), v(-23, GROUND, 21), v(-23, GROUND, -21), v(-60, 17, 0)];
@@ -121,14 +141,14 @@ export class Stage3D {
         view.rival ? seatLeader(this.lib, scene, view.rival, room[2]) : this.lib.place(scene, room[2], (o) => { o.position.set(-67, -55, 0); o.rotation.y = Math.PI / 2; }).then(() => null),
         this.lib.place(scene, 'a_board', (o) => { o.rotation.y = Math.PI; }),
       ]);
-      for (const p of people.slice(0, 2)) if (p) this.idle(p.object, p.model.clips, set);
+      for (const p of people.slice(0, 2)) if (p) set.mixers.push(new Hero(p.object, p.model.clips, p.file));
     }
     if (view.page === 'settings') {
       set.points = [v(86, -26, 0), v(-86, -26, 0), v(86, 24, 0), v(-86, 24, 0)];
       set.dir = v(0, 0.3, -1);
       const foe = view.leader === 'Leader_JakeGhost' ? 'Leader_Finn' : 'Leader_SuperJake';
       const people = await Promise.all([seatLeader(this.lib, scene, view.leader, room[2], true), seatLeader(this.lib, scene, foe, room[2])]);
-      people.forEach((p) => p && this.idle(p.object, p.model.clips, set));
+      people.forEach((p) => p && set.mixers.push(new Hero(p.object, p.model.clips, p.file)));
       // BMO skates a loop about 180 units wide; centre it behind the table.
       const bmo = await this.lib.place(scene, 'p_bmo', (o) => { o.position.set(-80, -36.5, 92); });
       if (bmo) this.idle(bmo.object, bmo.model.clips, set);
@@ -145,14 +165,14 @@ export class Stage3D {
     const p = await this.lib.place(set.scene, file);
     if (!p) return null;
     const { box } = p.model, span = box.getSize(v(0, 0, 0)), mid = box.getCenter(v(0, 0, 0)), k = size / Math.max(span.x, span.y, span.z);
-    const holder = new Group(), inner = new Group();
+    const holder = new Group(), body = new Group(), inner = new Group(), alive = file.startsWith('c_');
     inner.position.set(-mid.x, -box.min.y, -mid.z);
-    inner.add(p.object); holder.add(inner);
+    inner.add(p.object); body.add(inner); holder.add(body);
     holder.scale.setScalar(k); holder.position.copy(at); holder.rotation.y = turn;
-    const blob = shadow((span.x * 1.25), span.z * 1.5); blob.position.y = 0.25 / k;
-    holder.add(blob);
     set.scene.add(holder);
-    return { object: holder, mixer: this.idle(p.object, p.model.clips, set), clips: p.model.clips };
+    const mixer = this.idle(p.object, p.model.clips, set);
+    if (alive) { set.mixers.pop(); set.mixers.push(performer(new Puppet(body, p.object, file, span.y, span.x, 0), mixer)); }
+    return { object: holder, mixer, clips: p.model.clips };
   }
 
   // ---- map ----
@@ -171,6 +191,9 @@ export class Stage3D {
       this.tokens.set(pin.id, { pin, group, coin, look: '', at, stand: coin, size: COIN });
     });
     if (!this.land) this.road(scene);
+    // The painted land takes no light, so a clear sheet above it catches the shadows of what stands there.
+    const catcher = new Mesh(new PlaneGeometry(420, 420).rotateX(-Math.PI / 2), new ShadowMaterial({ color: '#141030', opacity: 0.34, depthWrite: false }));
+    catcher.receiveShadow = true; catcher.position.y = 0.12; catcher.renderOrder = 4; catcher.name = 'catcher'; scene.add(catcher);
     this.sky = clouds(paint(64, 64, (g) => { const c = g.createRadialGradient(32, 32, 6, 32, 32, 32); c.addColorStop(0, 'rgba(40,40,70,.6)'); c.addColorStop(1, 'rgba(40,40,70,0)'); g.fillStyle = c; g.fillRect(0, 0, 64, 64); }));
     scene.add(this.sky.group);
     const next = pins.find((p) => p.next) ?? pins.at(-1)!;
@@ -199,8 +222,8 @@ export class Stage3D {
         const top = paint(192, 192, (g) => { g.fillStyle = '#8d8478'; g.fillRect(0, 0, 192, 192); g.beginPath(); g.arc(96, 96, 78, 0, 7); g.lineWidth = 8; g.strokeStyle = '#6a6259'; g.stroke(); name(g, 99, 84, '#fff'); });
         const lid = new Mesh(new CircleGeometry(1.9, 32), new MeshBasicMaterial({ map: top }));
         lid.rotation.set(-Math.PI / 2, 0, Math.PI); lid.position.y = 0.72;
-        const stone = new Mesh(new CylinderGeometry(1.9, 2.15, 0.7, 32), basic('#4d463f')); stone.position.y = 0.36;
-        t.coin.add(shadow(5.6, 5), stone, lid);
+        const stone = new Mesh(new CylinderGeometry(1.9, 2.15, 0.7, 32), solid('#7d746a')); stone.position.y = 0.36;
+        t.coin.add(shadow(5, 4.6), stone, lid);
         t.stand = lid; t.size = 2.1;
         continue;
       }
@@ -213,7 +236,7 @@ export class Stage3D {
         roundRect(g, 82, 4, 92, 58, 20); g.fillStyle = INK; g.fill();
         g.save(); g.translate(32, 0); name(g, 35, 48, '#fff'); g.restore();
       });
-      const stand = new Group(), rim = new Mesh(new CylinderGeometry(COIN, COIN, 0.7, 48).rotateX(Math.PI / 2), basic(pin.next ? '#c8860d' : '#5a4636')), front = new Mesh(new CircleGeometry(COIN, 48), new MeshBasicMaterial({ map: face }));
+      const stand = new Group(), rim = new Mesh(new CylinderGeometry(COIN, COIN, 0.7, 48).rotateX(Math.PI / 2), solid(pin.next ? '#ffb928' : '#8a6a50', 0.4)), front = new Mesh(new CircleGeometry(COIN, 48), new MeshBasicMaterial({ map: face }));
       front.position.z = 0.36;
       stand.add(rim, front);
       if (!pin.next) for (let i = 0; i < 3; i++) {
@@ -221,8 +244,8 @@ export class Stage3D {
         star.position.set((i - 1) * 1.7, -COIN * (i === 1 ? 0.95 : 0.8), 0.6); stand.add(star);
       }
       stand.rotation.set(-0.3, Math.PI, 0, 'YXZ'); stand.position.y = COIN * k + 0.9; stand.scale.setScalar(k);
-      const base = new Mesh(new CylinderGeometry(1.7 * k, 2 * k, 0.8, 40), [basic(pin.next ? '#a86a08' : '#4a3a2e'), basic(pin.next ? '#ffd23f' : '#d9c8a8'), basic(INK)]); base.position.y = 0.42;
-      t.coin.add(shadow(COIN * 2.7 * k, COIN * 1.9 * k), base, stand);
+      const base = new Mesh(new CylinderGeometry(1.7 * k, 2 * k, 0.8, 40), [solid(pin.next ? '#d98e14' : '#7d6350', 0.5), solid(pin.next ? '#ffd23f' : '#d9c8a8', 0.5), basic(INK)]); base.position.y = 0.42;
+      t.coin.add(shadow(COIN * 2.1 * k, COIN * 1.7 * k), base, stand); for (const m of [base, rim]) m.castShadow = m.receiveShadow = true;
       if (pin.next) { const glow = new Mesh(new RingGeometry(3.4, 4.1, 48).rotateX(-Math.PI / 2), new MeshBasicMaterial({ color: '#fff3b0', transparent: true, depthWrite: false })); glow.position.y = 0.3; glow.name = 'glow'; t.coin.add(glow); }
       t.stand = stand; t.size = COIN * k;
     }
@@ -266,7 +289,7 @@ export class Stage3D {
       const old = this.seated; this.seated = null;
       if (old) { old.object.removeFromParent(); set.mixers = set.mixers.filter((m) => m !== old.mixer); }
       const p = await seatLeader(this.lib, set.scene, leader, undefined);
-      if (p && this.leader === leader) this.seated = { object: p.object, mixer: this.idle(p.object, p.model.clips, set) }; else p?.object.removeFromParent();
+      if (p && this.leader === leader) { const hero = new Hero(p.object, p.model.clips, p.file); set.mixers.push(hero); this.seated = { object: p.object, mixer: hero }; } else p?.object.removeFromParent();
     }
     await Promise.all(lands.map(async (land, lane) => {
       const old = this.lands.get(lane);
@@ -276,7 +299,7 @@ export class Stage3D {
       const object = await landscape(this.lib, this.art, set.scene, false, lane, land);
       if (this.lands.get(lane) !== mine) { object?.removeFromParent(); return; }
       old?.object?.removeFromParent(); mine.object = object;
-      if (old && object) this.tweens.burst(set.scene, v(-LAND_X, 0, LANE_Z[lane]), TINT[land], 8);
+      if (old && object && !calm.matches) set.fx.summon(v(-LAND_X, 0, LANE_Z[lane]), TINT[land], land, 1.1);
     }));
     await Promise.all(cast.map((c, lane) => this.actor(`d${lane}`, c, v(-7, GROUND, LANE_Z[lane]), 1.25, set)));
   }
@@ -288,7 +311,7 @@ export class Stage3D {
   private async actor(key: string, card: CardDef | null, at: Vector3, scale: number, set: Diorama, raised = false): Promise<void> {
     const old = this.cast.get(key);
     if ((old?.id ?? '') === (card?.id ?? '')) return;
-    const mine = { id: card?.id ?? '', group: new Group(), mixer: null as AnimationMixer | null };
+    const mine = { id: card?.id ?? '', group: new Group(), mixer: null as Mover | null };
     this.cast.set(key, mine);
     const drop = () => { if (!old) return; old.group.removeFromParent(); set.mixers = set.mixers.filter((m) => m !== old.mixer); };
     if (!card) { drop(); this.dirty = true; return; }
@@ -297,11 +320,15 @@ export class Stage3D {
     if (this.lib.dead || this.cast.get(key) !== mine) return;
     const { group } = mine;
     group.position.copy(at); group.rotation.y = Math.PI / 2;
-    if (p) { group.add(p.body); mine.mixer = p.mixer; if (p.mixer) set.mixers.push(p.mixer); }
+    if (p) {
+      group.add(p.body);
+      mine.mixer = p.model ? performer(new Puppet(p.body, p.model, card.id, p.height, p.width, 0, card.type === 'building'), p.mixer) : p.mixer;
+      if (mine.mixer) set.mixers.push(mine.mixer);
+      const { skin } = p; if (skin && !calm.matches) { skin.gone.value = 1; this.tweens.add(560, (t) => { skin.gone.value = t >= 1 ? 0 : 1 - easeOut(t); }); }
+    }
     else { const c = cardMesh(this.art, card, 4.6); c.position.y = 3.4; c.rotation.x = -0.2; group.add(c); }
-    const w = p?.width ?? 4.6, d = p?.depth ?? 2.6;
-    if (raised) { const base = new Mesh(new CylinderGeometry(4.2, 4.8, 6, 40), [basic('#4a3052'), basic(TINT[card.faction]), basic(INK)]); base.position.y = -3; group.add(base); }
-    const blob = shadow(w * 1.2, d * 1.5); blob.position.y = raised ? 0.05 : 0.2; group.add(blob);
+    if (raised) { const base = new Mesh(new CylinderGeometry(4.2, 4.8, 6, 40), [solid('#7a5288'), solid(TINT[card.faction]), basic(INK)]); base.position.y = -3; base.castShadow = base.receiveShadow = true; group.add(base); }
+    if (!calm.matches) set.fx.summon(at, TINT[card.faction], null, 0.8);
     set.scene.add(group);
     this.dirty = true;
     if (calm.matches) group.scale.setScalar(scale);
@@ -312,7 +339,7 @@ export class Stage3D {
   forged(): void {
     const set = this.sets.get('forge'), a = this.cast.get('result');
     if (!set || !a || calm.matches) return;
-    this.tweens.burst(set.scene, a.group.position.clone().add(v(3, 5, 0)), '#ffd23f', 16, 2);
+    set.fx.spell(a.group.position.clone().add(v(1, 5, 0)), '#ffd23f');
     const y = a.group.position.y;
     this.tweens.add(800, (t) => { a.group.position.y = y + Math.sin(t * Math.PI) * 4; a.group.rotation.y = Math.PI / 2 + ease(t) * Math.PI * 4; }, () => { a.group.position.y = y; a.group.rotation.y = Math.PI / 2; });
     this.run();
@@ -338,7 +365,7 @@ export class Stage3D {
       length = 1400;
     }
     await new Promise((r) => setTimeout(r, length));
-    this.tweens.burst(set.scene, v(3, 5, z), '#ffd23f', 16, 2);
+    set.fx.spell(v(2, 6, z), kind === 'Normal' ? '#ffd23f' : '#8fe8ff');
     this.run();
     await new Promise((r) => setTimeout(r, 260));
   }
@@ -379,8 +406,7 @@ export class Stage3D {
     if (!w || !h || !this.page) return;
     if (w !== this.W || h !== this.H) {
       this.W = w; this.H = h;
-      this.renderer.setPixelRatio(dpr());
-      this.renderer.setSize(w, h, false);
+      this.pipe.size(w, h);
     }
     const set = this.sets.get(this.page), settle = () => {
       if (this.lib.dead) return;
@@ -446,7 +472,7 @@ export class Stage3D {
   private tick = (now: number): void => {
     this.frame = 0;
     if (this.lib.dead || !this.canvas.isConnected || !this.page) return;
-    const busy = this.from !== null || this.tweens.active || this.dirty;
+    const busy = this.from !== null || this.tweens.active || this.dirty || (this.sets.get(this.page)?.fx.active ?? false);
     if (!calm.matches || busy) this.run();
     if (!busy && (now - this.last < 31 || document.querySelector('dialog[open]'))) return;
     const dt = Math.min(0.1, (now - this.last) / 1000), set = this.sets.get(this.page)!;
@@ -457,16 +483,19 @@ export class Stage3D {
       if (t >= 1) this.from = null;
     }
     applyPose(this.camera, this.pose, this.W, this.H);
-    if (!calm.matches) for (const m of set.mixers) m.update(dt);
-    this.tweens.run(now);
+    if (!calm.matches) { TIME.value += dt; for (const m of set.mixers) m.update(dt); }
+    this.tweens.run(now); set.fx.update(dt);
     if (this.page === 'map') this.follow(now, set);
-    this.renderer.render(set.scene, this.camera);
+    this.pipe.render(set.scene, this.camera, null, this.page === 'map' ? 0.16 : 0.3);
   };
   /** Keeps the HTML buttons on top of their coins. */
   private follow(now: number, set: Diorama): void {
     const p = v(0, 0, 0), r = this.area(), dist = this.camera.position.distanceTo(this.pose.at), reach = dist * 2.4, fog = set.scene.fog as Fog;
     fog.near = dist * 1.35; fog.far = dist * 3.6;
     this.sky?.drift(now);
+    // The sun travels with the visitor, so shadows stay sharp wherever they look.
+    const { key } = set.light, catcher = set.scene.getObjectByName('catcher'), step = v(Math.round(this.mapAt.x / 4) * 4, 0, Math.round(this.mapAt.z / 4) * 4).sub(key.target.position);
+    if (step.lengthSq() > 0.01) { key.target.position.add(step); key.position.add(step); catcher?.position.add(step); }
     let near: Token | null = null, best = Infinity;
     for (const t of this.tokens.values()) {
       if (t.pin.next && !calm.matches) {
@@ -491,8 +520,7 @@ export class Stage3D {
     this.resizer.disconnect();
     this.lib.dispose();
     for (const s of this.sets.values()) dispose(s.scene);
-    this.renderer.dispose();
-    this.renderer.forceContextLoss();
+    this.pipe.dispose();
     this.canvas.remove();
   }
 }
@@ -501,13 +529,14 @@ export class Stage3D {
 export class Turntable {
   readonly canvas = document.createElement('canvas');
   private renderer: WebGLRenderer; private scene = new Scene(); private camera = new PerspectiveCamera(30, 1, 1, 800);
-  private lib = new Library(); private mixer: AnimationMixer | null = null; private spin = new Group();
+  private lib = new Library(); private mixer: Mover | null = null; private spin = new Group();
   private last = 0; private held = false; private angle = 0.35;
 
   constructor(private art: Assets, size: number) {
     this.canvas.className = 'turntable'; this.canvas.style.width = this.canvas.style.height = `${size}px`;
     this.renderer = new WebGLRenderer({ canvas: this.canvas, antialias: true, alpha: true, powerPreference: 'low-power' });
     this.renderer.setPixelRatio(dpr()); this.renderer.setSize(size, size, false);
+    this.renderer.shadowMap.enabled = true;
     this.scene.add(this.spin);
     let x = 0;
     this.canvas.addEventListener('pointerdown', (e) => { this.held = true; x = e.clientX; this.canvas.setPointerCapture(e.pointerId); });
@@ -520,9 +549,9 @@ export class Turntable {
     const p = await piece(this.lib, this.art, c, true);
     if (this.lib.dead) return;
     const r = Math.max(p.width, p.depth) * 0.62;
-    const base = new Mesh(new CylinderGeometry(r, r * 1.1, 0.8, 48), [basic('#4a3052'), basic(TINT[c.faction]), basic(INK)]); base.position.y = -0.4;
-    this.mixer = p.mixer;
-    this.spin.add(p.body, base, shadow(p.width * 1.1, p.depth * 1.3));
+    const base = new Mesh(new CylinderGeometry(r, r * 1.1, 0.8, 48), [solid('#7a5288'), solid(TINT[c.faction]), basic(INK)]); base.position.y = -0.4; base.receiveShadow = true;
+    this.mixer = p.model ? performer(new Puppet(p.body, p.model, c.id, p.height, p.width, 0, c.type === 'building'), p.mixer) : p.mixer;
+    this.spin.add(p.body, base);
     this.frame(v(0, p.height / 2 - 0.4, 0), Math.max(p.height + 1.6, r * 2.3));
   }
   /** Shows a leader from the waist up. Returns false when there is no model for them. */
@@ -530,9 +559,7 @@ export class Turntable {
     await this.lib.open();
     const p = await this.lib.place(this.spin, this.lib.index?.leaders[id]?.file);
     if (!p) return false;
-    this.mixer = new AnimationMixer(p.object);
-    const idle = p.model.clips.find((c) => c.name === 'idle');
-    if (idle) this.mixer.clipAction(idle).play();
+    this.mixer = new Hero(p.object, p.model.clips, p.file);
     const { box } = p.model, top = box.max.y, tall = Math.min(top - box.min.y, 46);
     p.object.position.set(-(box.min.x + box.max.x) / 2, 0, 0);
     this.frame(v(0, top - tall * 0.5, 0), tall * 1.12);
@@ -540,6 +567,7 @@ export class Turntable {
   }
   private frame(at: Vector3, size: number): void {
     if (this.lib.dead) return;
+    rig(this.scene, 'Picnic', 1024, size, at);
     this.camera.position.copy(at).add(v(0, size * 0.32, size * 2)); this.camera.lookAt(at); this.camera.updateMatrixWorld();
     requestAnimationFrame(this.draw);
   }
@@ -549,7 +577,7 @@ export class Turntable {
     if (!calm.matches) requestAnimationFrame(this.draw);
     if (now - this.last < 31 && !calm.matches) return;
     const dt = Math.min(0.1, (now - this.last) / 1000); this.last = now;
-    if (!calm.matches) this.mixer?.update(dt);
+    if (!calm.matches) { TIME.value += dt; this.mixer?.update(dt); }
     // Sways rather than spinning, so the face stays in view until someone turns it.
     this.spin.rotation.y = this.angle + (calm.matches || this.held ? 0 : Math.sin(now / 1300) * 0.45);
     this.renderer.render(this.scene, this.camera);
