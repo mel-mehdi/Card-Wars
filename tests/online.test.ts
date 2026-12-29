@@ -3,6 +3,7 @@ import { chooseAction, legalActions, MAX_MOVES } from '../src/engine/ai';
 import { Battle, foeOf } from '../src/engine/battle';
 import type { Action, RingResult, Side } from '../src/engine/types';
 import type { Link } from '../src/net/link';
+import { Courier, isPass, newPass, packet, splitter } from '../src/net/relay';
 import { Session, type OnlineDuel } from '../src/net/session';
 import { checkAction, cleanName, Codec, type Msg, type WireSetup } from '../src/net/wire';
 import { data } from './data';
@@ -80,5 +81,22 @@ describe('online duel', () => {
     expect(duels.map((d) => d.length)).toEqual([2, 2]);
     guest.leave();
     expect(gone).toEqual(['left']);
+  });
+  it('delivers every relayed message once and in order over a bad line', () => {
+    let seed = 7;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647, air: (() => void)[] = [], got: string[][] = [[], []];
+    const post = (to: number) => (f: string) => { for (let i = 0; i < 2; i++) if (rnd() > 0.4) air.splice(Math.floor(rnd() * (air.length + 1)), 0, () => ends[to].read(f)); };
+    const ends: Courier[] = [new Courier(post(1), (m) => got[0].push(m)), new Courier(post(0), (m) => got[1].push(m))];
+    const said = [0, 1].map((i) => Array.from({ length: 60 }, (_, n) => `${i}-${n}`));
+    for (let n = 0; n < 60; n++) { ends[0].send(said[0][n]); ends[1].send(said[1][n]); air.shift()?.(); }
+    for (let k = 0; k < 40; k++) { while (air.length) air.shift()!(); ends.forEach((e) => e.repeat(0)); }
+    expect(got).toEqual([said[1], said[0]]);
+  });
+  it('reads relay packets in whatever pieces they arrive', () => {
+    const sizes = [0, 5, 127, 128, 16383, 16384, 70000], seen: number[][] = [], read = splitter((h, b) => seen.push([h, b.length]));
+    const all = sizes.flatMap((n) => [...packet(0x30, new Uint8Array(n))]);
+    for (let i = 0, step = 1; i < all.length; i += step, step = (step * 7) % 5003) read(Uint8Array.from(all.slice(i, i + step)));
+    expect(seen).toEqual(sizes.map((n) => [0x30, n]));
+    expect(isPass(newPass())).toBe(true); expect(isPass({ room: '#', key: '' })).toBe(false); expect(isPass(null)).toBe(false);
   });
 });

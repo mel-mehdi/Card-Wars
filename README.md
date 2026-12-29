@@ -43,7 +43,7 @@ Every page and duel opens in 3D. **Settings > 3D graphics**, or the **3D** butto
 
 The **Online** page lets two people duel each other. Create a room and send the code or link to a friend, or press **Find an opponent** to meet anyone else who is looking. Both players use their current deck and hero.
 
-- The two browsers connect directly (WebRTC). The free public server of [PeerJS](https://peerjs.com) only introduces them, so nothing has to be installed or paid for, but matchmaking depends on that server. Some networks block direct connections.
+- The two browsers connect directly (WebRTC). The free public server of [PeerJS](https://peerjs.com) only introduces them, so nothing has to be installed or paid for, but matchmaking depends on that server. Some networks block direct connections; after 5 seconds the duel then runs through two free public MQTT servers (EMQX and HiveMQ), encrypted with a key only the two players have. These servers are meant for light use and come without a guarantee.
 - The player who opened the room runs the rules and checks every move of the other. Hidden cards are not sent, but the host's own browser knows both hands, so this suits friendly games and not prize tournaments.
 - Attacker and defender both spin the battle ring, at the relaxed speed. A turn ends after 2 minutes. Leaving counts as a loss; a lost connection does not count.
 - Online duels give no coins, cards or stars.
@@ -59,7 +59,7 @@ Keys: `1`-`7` select a card, `E` ends the turn, `Space` stops the battle ring, `
 | --- | --- |
 | `src/engine` | Rules, card effects and AI. No browser code, so both views share it. |
 | `src/meta` | Save game, rewards, decks, chests, forge |
-| `src/net` | Online duels: finding an opponent (`link.ts`), messages and their checks (`wire.ts`), the shared duel (`session.ts`) |
+| `src/net` | Online duels: finding an opponent (`link.ts`), the relay for strict networks (`relay.ts`), messages and their checks (`wire.ts`), the shared duel (`session.ts`) |
 | `src/view` | Battle screen (2D board, text, hand and input), `board3d.ts` (3D duel), `stage3d.ts` (3D pages), `map3d.ts` (pop-up campaign map), `kit3d.ts` (shared 3D parts), card painting, layout, sound |
 | `src/ui` | Menus and dialogs |
 | `tools` | Importers for card data and art, and for 3D models |

@@ -10,7 +10,8 @@ type State = { is: 'idle' } | { is: 'busy'; text: string } | { is: 'hosting'; co
 const TROUBLE: Record<Trouble, string> = {
   none: 'Nobody is waiting under that code. Check it with your friend; the room only exists while their page is open.',
   full: 'That duel has already started without you.', taken: 'That room code is in use. Try again.',
-  blocked: 'You found each other, but your networks do not allow a direct connection. Try another Wi-Fi or mobile data.',
+  blocked: 'You found each other, but no connection could be made, directly or through the relay. Try another Wi-Fi or mobile data.',
+  asleep: 'The other player’s page does not answer. Ask them to open it again and keep it on screen, then try once more.',
   offline: 'The matchmaking server cannot be reached. Check your internet connection and try again.', cancelled: '',
 };
 
@@ -111,7 +112,7 @@ export class OnlinePage {
     if (s.is === 'hosting') {
       const link = `${location.origin}${location.pathname}?room=${s.code}`;
       const copy = async (text: string, done: string) => { try { await navigator.clipboard.writeText(text); toast(done); } catch { toast('Copying is blocked here. Select the code and copy it.'); } };
-      return wait('Waiting for your friend', h('p', {}, 'Send them this code or the link. The duel starts when they join. Keep this page open.'), h('output', { class: 'code' }, s.code),
+      return wait('Waiting for your friend', h('p', {}, 'Send them this code or the link. The duel starts when they join. Keep this page open and on screen: a phone may pause it while you use another app.'), h('output', { class: 'code' }, s.code),
         h('div', { class: 'row' }, h('button', { class: 'btn green', onclick: () => void copy(link, 'Link copied') }, 'Copy link'), h('button', { class: 'btn', onclick: () => void copy(s.code, 'Code copied') }, 'Copy code')));
     }
     const field = h('input', { type: 'text', class: 'text code-in', value: this.invite, maxLength: 200, autocomplete: 'off', spellcheck: false, placeholder: 'ABCDE', 'aria-label': 'Room code' });
@@ -127,7 +128,7 @@ export class OnlinePage {
         h('div', { class: 'row' }, h('button', { class: 'btn', disabled: !!problem, onclick: () => void this.find('room') }, 'Create a room'))),
       h('section', { class: 'box' }, h('h2', {}, 'Quick match'), h('p', {}, 'Duel anyone who is looking for an opponent right now.'),
         h('div', { class: 'row' }, h('button', { class: 'btn gold', disabled: !!problem, onclick: () => void this.find('quick') }, 'Find an opponent'))),
-      h('p', { class: 'meta' }, 'Online, attacker and defender both spin the battle ring, and a turn lasts at most 2 minutes. The two browsers connect directly, so your opponent’s device can see your IP address.'),
+      h('p', { class: 'meta' }, 'Online, attacker and defender both spin the battle ring, and a turn lasts at most 2 minutes. The two browsers connect directly, so your opponent’s device can see your IP address. If a network does not allow that, the duel runs encrypted through a public relay.'),
     ].filter((x) => x !== null);
   }
 }
