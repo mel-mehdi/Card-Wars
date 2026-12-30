@@ -2,8 +2,9 @@ import { BufferAttribute, BufferGeometry, Color, CylinderGeometry, DoubleSide, I
 import type { Land } from '../engine/types';
 import { GROUND, HALF_LANE, LANE_Z } from './kit3d';
 import { sway, TIME } from './look';
+import { dice } from '../world/noise';
 
-type Shape = 'corn' | 'tree' | 'cotton' | 'tuft' | 'reed' | 'flower' | 'rock' | 'crystal' | 'drop' | 'mushroom';
+export type Shape = 'corn' | 'tree' | 'cotton' | 'tuft' | 'reed' | 'flower' | 'rock' | 'crystal' | 'drop' | 'mushroom';
 interface Crop { shape: Shape; n: number; size: [number, number]; colors?: string[]; tint?: number; groups: number; spread: number; glow?: number; on: (h: number, s: number, l: number) => boolean }
 const GRASS = (h: number, s: number, l: number): boolean => h > 0.17 && h < 0.42 && s > 0.18 && l > 0.08;
 const ANY = (): boolean => true;
@@ -19,10 +20,8 @@ const CROPS: Record<string, Crop[]> = {
   Candy: [{ shape: 'drop', n: 60, size: [2.7, 6.3], groups: 18, spread: 13, colors: ['#ff7eb6', '#ffd84d', '#8fe388', '#7fcfff', '#c79bff', '#ff9e5e'], on: ANY }],
 };
 
-function dice(seed: number): () => number { let a = seed; return () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
-
 /** Collects triangles with a shade per corner; every shape is one unit tall and stands on the ground. */
-class Mould {
+export class Mould {
   private p: number[] = []; private n: number[] = []; private c: number[] = [];
   corner(x: number, y: number, z: number, normal: Vector3, shade: Color): void { this.p.push(x, y, z); this.n.push(normal.x, normal.y, normal.z); this.c.push(shade.r, shade.g, shade.b); }
   add(g: BufferGeometry, at: Matrix4, shade: (y: number) => Color): void {
@@ -35,7 +34,7 @@ class Mould {
     return g;
   }
 }
-const grey = (v: number): Color => new Color(v, v, v);
+export const grey = (v: number): Color => new Color(v, v, v);
 function blades(m: Mould, count: number, width: number, lean: number, tall = 1): void {
   const up = new Vector3(0, 1, 0), r = dice(count * 31);
   for (let i = 0; i < count; i++) {
@@ -44,7 +43,7 @@ function blades(m: Mould, count: number, width: number, lean: number, tall = 1):
     for (let k = 0; k < 3; k++) { const [a0, a1] = steps[k].e, [b0, b1] = steps[k + 1].e, s0 = grey(0.62 + steps[k].t * 0.5), s1 = grey(0.62 + steps[k + 1].t * 0.5); m.corner(...a0.toArray(), up, s0); m.corner(...a1.toArray(), up, s0); m.corner(...b0.toArray(), up, s1); if (k < 2) { m.corner(...a1.toArray(), up, s0); m.corner(...b1.toArray(), up, s1); m.corner(...b0.toArray(), up, s1); } }
   }
 }
-function shape(kind: Shape): BufferGeometry {
+export function shape(kind: Shape): BufferGeometry {
   const m = new Mould(), at = new Matrix4(), lathe = (points: [number, number][], sides = 12) => new LatheGeometry(points.map(([x, y]) => new Vector2(x, y)), sides);
   if (kind === 'tuft') blades(m, 7, 0.17, 0.42);
   if (kind === 'reed') blades(m, 9, 0.075, 0.55);

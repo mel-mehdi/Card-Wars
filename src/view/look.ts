@@ -13,7 +13,7 @@ export interface Skin { flash: { value: number }; tint: { value: Color }; gone: 
 export const skin = (edge = '#ffffff'): Skin => ({ flash: { value: 0 }, tint: { value: new Color('#ffffff') }, gone: { value: 0 }, edge: { value: new Color(edge) }, dim: { value: 0 } });
 
 /** Two soft steps of light, like the shading of a cartoon cel. */
-const ramp = ((): DataTexture => {
+export const ramp = ((): DataTexture => {
   const n = 64, step = (a: number, b: number, x: number) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
   const t = new DataTexture(Uint8Array.from({ length: n }, (_, i) => { const x = i / (n - 1); return 255 * (0.62 * step(0.46, 0.6, x) + 0.38 * step(0.74, 0.92, x)); }), n, 1, RedFormat);
   t.minFilter = t.magFilter = LinearFilter; t.needsUpdate = true;

@@ -9,8 +9,10 @@ import { HALF_HEIGHT } from './look';
 export type Tier = 0 | 1 | 2;
 /** Steps taken one after another on slow devices: first a slightly coarser picture, then fewer effects. */
 const STEPS: [Tier, number][] = [[2, 1], [1, 1], [1, 0.82], [1, 0.7], [0, 0.7], [0, 0.55]];
-/** Where a slow device ended up, so the next scene starts there. */
-let settled = -1;
+/** The drawn style depends on clean lines, so it gives up effects and smoothing samples first and keeps nearly all of its pixels. */
+const DRAWN: [Tier, number][] = [[2, 1], [1, 1], [0, 1], [0, 0.9], [0, 0.8]];
+/** Where a slow device ended up, so the next scene starts there. One for each style. */
+const settled = { painted: -1, drawn: -1 };
 
 const VERT = `precision highp float; in vec3 position; out vec2 uv; void main(){ uv = position.xy * .5 + .5; gl_Position = vec4(position.xy, 0., 1.); }`;
 const HEAD = `precision highp float; in vec2 uv; out vec4 color; uniform sampler2D map; uniform vec2 texel;\n`;
@@ -44,11 +46,37 @@ void main(){ vec3 c = vec3(0.); for (int i = 0; i < 4; i++) c += min(texture(map
 const BLUR = `${HEAD}
 uniform vec2 dir;
 void main(){ vec3 c = texture(map, uv).rgb * .227; vec2 a = dir * texel * 1.385, b = dir * texel * 3.231; c += (texture(map, uv + a).rgb + texture(map, uv - a).rgb) * .316 + (texture(map, uv + b).rgb + texture(map, uv - b).rgb) * .0703; color = vec4(c, 1.); }`;
+/** Smooths the stair-steps that are left along edges and ink lines, by blending each one along its own direction. */
+const SOFTEN = `${HEAD}
+float lum(vec3 c){ return dot(c, vec3(.299, .587, .114)); }
+void main(){
+  vec3 m = texture(map, uv).rgb;
+  float a = lum(texture(map, uv + vec2(-.5, -.5) * texel).rgb), b = lum(texture(map, uv + vec2(.5, -.5) * texel).rgb), c = lum(texture(map, uv + vec2(-.5, .5) * texel).rgb), d = lum(texture(map, uv + vec2(.5, .5) * texel).rgb), e = lum(m);
+  float lo = min(e, min(min(a, b), min(c, d))), hi = max(e, max(max(a, b), max(c, d)));
+  if (hi - lo < max(.03, hi * .07)) { color = vec4(m, 1.); return; }
+  vec2 dir = vec2((c + d) - (a + b), (a + c) - (b + d));
+  dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + max((a + b + c + d) * .03, .008)), -8., 8.) * texel;
+  vec3 near2 = .5 * (texture(map, uv - dir / 6.).rgb + texture(map, uv + dir / 6.).rgb), far2 = near2 * .5 + .25 * (texture(map, uv - dir * .5).rgb + texture(map, uv + dir * .5).rgb);
+  float l = lum(far2); color = vec4(l < lo || l > hi ? near2 : far2, 1.);
+}`;
 const FINISH = `${HEAD}
-uniform sampler2D shade, glow1, glow2; uniform float ao, bloom, vignette, mood, danger; uniform vec3 hue;
+uniform sampler2D shade, glow1, glow2, depth; uniform float ink; uniform vec2 lens, pen;
+// One over the distance: it changes evenly along any flat surface, so a bend in it is an edge.
+float near(vec2 p){ float d = texture(depth, p).r; return d >= 1. ? .0004 : (lens.y - d * (lens.y - lens.x)) / (lens.x * lens.y); }
+uniform float ao, bloom, vignette, mood, danger; uniform vec3 hue;
 void main(){
   vec3 c = texture(map, uv).rgb;
   if (ao > 0.) c *= mix(vec3(1.), mix(vec3(.34, .26, .44), vec3(1.), texture(shade, uv).r), ao);
+  if (ink > 0.) {
+    // A core line and a fainter one around it, so the edge of the ink is soft and not a row of steps.
+    float m = near(uv), line = 0., top = m;
+    for (int i = 0; i < 2; i++) {
+      vec2 p = pen * float(i + 1); float l = near(uv - vec2(p.x, 0.)), r = near(uv + vec2(p.x, 0.)), b = near(uv - vec2(0., p.y)), t = near(uv + vec2(0., p.y)), peak = max(m, max(max(l, r), max(b, t)));
+      line = max(line, smoothstep(.035, .11, max(abs(l + r - 2. * m), abs(b + t - 2. * m)) / peak / float(i + 1)) * (i == 0 ? 1. : .42)); top = max(top, peak);
+    }
+    float away = 1. / top;
+    c = mix(c, c * vec3(.13, .1, .16), line * ink * mix(.92, .3, smoothstep(40., 420., away)));
+  }
   if (bloom > 0.) c += (texture(glow1, uv).rgb * .55 + texture(glow2, uv).rgb * .6) * bloom;
   // A strong spell fills the room with its own light; what shines by itself stays bright.
   if (mood > 0.) { float l = dot(c, vec3(.3, .55, .15)); c = mix(c, hue * (l * 1.25 + .01) + c * .16, mood * (1. - .55 * smoothstep(.75, 1.6, max(c.r, max(c.g, c.b))))); }
@@ -68,15 +96,17 @@ export class Pipeline {
   /** Called after the quality changed by itself. */
   onTier: (() => void) | null = null;
   private W = 1; private H = 1;
-  private main: WebGLRenderTarget | null = null; private half: WebGLRenderTarget[] = []; private glow: WebGLRenderTarget[] = [];
+  private main: WebGLRenderTarget | null = null; private page: WebGLRenderTarget | null = null; private half: WebGLRenderTarget[] = []; private glow: WebGLRenderTarget[] = [];
   private quad = new Mesh(new PlaneGeometry(2, 2)); private stage = new Scene(); private flat = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private passes = new Map<string, RawShaderMaterial>();
   private timer: { ext: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null; open: WebGLQuery[]; seen: number[]; skip: number };
 
-  constructor(canvas: HTMLCanvasElement) {
+  /** `ink` draws outlines around everything, 0 to 1. They take the place of darkened creases. */
+  constructor(canvas: HTMLCanvasElement, readonly ink = 0) {
     this.gl = new WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
     const small = matchMedia('(pointer: coarse)').matches;
-    this.step = Math.max(settled, small ? 2 : 0);
+    this.step = Math.max(this.settled, this.drawn ? (small ? 1 : 0) : small ? 2 : 0);
+    if (this.drawn && small) this.floor = 1;
     this.gl.shadowMap.enabled = true;
     this.gl.shadowMap.type = PCFShadowMap;
     this.gl.info.autoReset = false;
@@ -84,19 +114,24 @@ export class Pipeline {
     this.quad.frustumCulled = false; this.stage.add(this.quad);
     this.timer = { ext: this.gl.getContext().getExtension('EXT_disjoint_timer_query_webgl2') as never, open: [], seen: [], skip: 50 };
   }
-  get tier(): Tier { return STEPS[this.step][0]; }
-  get shadowSize(): number { return [1024, 1536, 2048][this.tier]; }
+  private get drawn(): boolean { return this.ink > 0; }
+  private get steps(): [Tier, number][] { return this.drawn ? DRAWN : STEPS; }
+  private get settled(): number { return this.drawn ? settled.drawn : settled.painted; }
+  get tier(): Tier { return this.steps[this.step][0]; }
+  get shadowSize(): number { return (this.drawn ? [1024, 1536, 1536] : [1024, 1536, 2048])[this.tier]; }
   size(w: number, h: number): void {
-    const k = dpr() * STEPS[this.step][1];
+    // Very large windows are capped, so a big screen does not cost several times as much.
+    const fit = this.drawn ? Math.min(1, Math.sqrt(2.6e6 / (w * h * dpr() ** 2))) : 1, k = dpr() * this.steps[this.step][1] * fit;
     this.gl.setPixelRatio(k); this.gl.setSize(w, h, false);
     const W = Math.max(2, Math.floor(w * k)), H = Math.max(2, Math.floor(h * k));
     if (W === this.W && H === this.H && this.main) return;
     this.W = W; this.H = H;
     this.free();
     const depth = new DepthTexture(W, H);
-    this.main = new WebGLRenderTarget(W, H, { samples: this.tier ? 4 : 2, type: HalfFloatType, depthTexture: depth });
+    this.main = new WebGLRenderTarget(W, H, { samples: this.drawn ? [0, 0, 2][this.tier] : this.tier ? 4 : 2, type: HalfFloatType, depthTexture: depth });
     const target = (d: number, ao = false) => new WebGLRenderTarget(Math.max(1, W >> d), Math.max(1, H >> d), { type: HalfFloatType, format: ao ? RGFormat : undefined, minFilter: LinearFilter, magFilter: LinearFilter, depthBuffer: false });
-    if (this.tier === 2) this.half = [target(1, true), target(1, true)];
+    if (this.drawn) this.page = new WebGLRenderTarget(W, H, { minFilter: LinearFilter, magFilter: LinearFilter, depthBuffer: false });
+    if (this.tier === 2 && !this.drawn) this.half = [target(1, true), target(1, true)];
     if (this.tier) this.glow = [target(2), target(2), target(4), target(4)];
   }
   private pass(name: string, frag: string, map: Texture, to: WebGLRenderTarget | null, more: Record<string, unknown> = {}): void {
@@ -118,29 +153,34 @@ export class Pipeline {
     this.clock(true);
     HALF_HEIGHT.value = main.height / 2;
     // Shadows follow every second frame where the graphics chip is weak; the eye does not notice.
-    this.beat++; if (this.tier === 2 || scene !== this.drawn || this.beat % 2) gl.shadowMap.needsUpdate = true;
-    this.drawn = scene;
+    this.beat++; if ((this.tier === 2 && !this.drawn) || scene !== this.shown || this.beat % (this.tier ? 2 : 3) === 0) gl.shadowMap.needsUpdate = true;
+    this.shown = scene;
     gl.setRenderTarget(main); gl.render(scene, camera);
     if (this.half.length) {
       const [a, b] = this.half;
-      this.pass('ao', OCCLUSION, main.depthTexture!, a, { proj: camera.projectionMatrix, unproj: (this.inverse ??= new Matrix4()).copy(camera.projectionMatrixInverse), reach: 3.4 });
+      this.pass('ao', OCCLUSION, main.depthTexture!, a, { proj: camera.projectionMatrix, unproj: (this.inverse ??= new Matrix4()).copy(camera.projectionMatrixInverse), reach: this.reach });
       this.pass('smooth', SMOOTH, a.texture, b, { dir: new Vector2(1, 0) }); this.pass('smooth', SMOOTH, b.texture, a, { dir: new Vector2(0, 1) });
     }
-    if (this.glow.length) {
+    if (this.glow.length && this.shine) {
       const [a, b, c, d] = this.glow, x = new Vector2(1, 0), y = new Vector2(0, 1);
       this.pass('bright', BRIGHT, main.texture, a);
       this.pass('blur', BLUR, a.texture, b, { dir: x }); this.pass('blur', BLUR, b.texture, a, { dir: y });
       this.pass('blur', BLUR, a.texture, c, { dir: x }); this.pass('blur', BLUR, c.texture, d, { dir: y }); this.pass('blur', BLUR, d.texture, c, { dir: x }); this.pass('blur', BLUR, c.texture, d, { dir: y });
     }
-    this.pass('finish', FINISH, main.texture, null, { shade: this.half[0]?.texture ?? null, glow1: this.glow[0]?.texture ?? null, glow2: this.glow[3]?.texture ?? null, ao: this.half.length ? 0.85 : 0, bloom: this.glow.length ? 1 : 0, vignette, mood: this.mood, hue: this.hue, danger: this.danger });
+    this.pass('finish', FINISH, main.texture, this.page, { shade: this.half[0]?.texture ?? null, glow1: this.glow[0]?.texture ?? null, glow2: this.glow[3]?.texture ?? null, ao: this.half.length ? 0.85 : 0, bloom: this.glow.length && this.shine ? 1 : 0, vignette, depth: main.depthTexture, ink: this.ink, lens: new Vector2(camera.near, camera.far), pen: new Vector2(1 / main.width, 1 / main.height).multiplyScalar(Math.max(1, Math.round(main.height / 1000))), mood: this.mood, hue: this.hue, danger: this.danger });
+    if (this.page) this.pass('soften', SOFTEN, this.page.texture, null);
     if (front) { gl.autoClear = false; gl.clearDepth(); gl.render(front.scene, front.camera); gl.autoClear = true; }
     this.clock(false);
   }
+  /** Whether anything in sight glows; without it the passes for that are skipped. */
+  shine = true;
+  /** Size of the creases that get darker, in scene units. */
+  reach = 3.4;
   /** Coloured light over the whole picture, 0 to 1. */
   mood = 0;
   /** Red closing in from the edges while the player is nearly beaten, 0 to 1. */
   danger = 0; readonly hue = new Color('#ff5a2a');
-  private beat = 0; private drawn: Scene | null = null;
+  private beat = 0; private shown: Scene | null = null;
   private inverse: Matrix4 | null = null;
   /** Graphics time of a few recent frames in milliseconds, where the browser reveals it. */
   get cost(): number { const s = [...this.timer.seen].sort((a, b) => a - b); return s.length ? s[s.length >> 1] : 0; }
@@ -167,11 +207,16 @@ export class Pipeline {
       gl.deleteQuery(q);
     }
     if (open.length < 4) { const q = gl.createQuery(); if (q) { gl.beginQuery(ext.TIME_ELAPSED_EXT, q); open.push(q); this.asking = true; } }
-    if (seen.length === 60 && this.cost > 14.5) { seen.length = 0; this.timer.skip = 20; this.lower(); }
+    if (seen.length < 60) return;
+    if (this.cost > 14.5) { seen.length = 0; this.calm = 0; this.timer.skip = 20; this.lower(); return; }
+    // A slow moment, such as another program at work, must not cost sharpness for good. Every return that fails makes the next wait longer.
+    this.calm = this.cost < 8.5 ? this.calm + 1 : 0;
+    if (this.drawn && this.calm > this.patience && this.step > this.floor) { this.calm = 0; this.patience = Math.min(14400, this.patience * 2); seen.length = 0; this.timer.skip = 20; settled.drawn = --this.step; this.W = 0; this.onTier?.(); }
   }
+  private calm = 0; private patience = 300; private floor = 0;
   /** One step down in quality. */
-  lower(): void { if (this.step >= STEPS.length - 1) return; settled = ++this.step; this.W = 0; this.onTier?.(); }
-  private free(): void { for (const t of [this.main, ...this.half, ...this.glow]) { t?.depthTexture?.dispose(); t?.dispose(); } this.main = null; this.half = []; this.glow = []; }
+  lower(): void { if (this.step >= this.steps.length - 1) return; settled[this.drawn ? 'drawn' : 'painted'] = ++this.step; this.W = 0; this.onTier?.(); }
+  private free(): void { for (const t of [this.main, this.page, ...this.half, ...this.glow]) { t?.depthTexture?.dispose(); t?.dispose(); } this.main = this.page = null; this.half = []; this.glow = []; }
   dispose(): void {
     this.free();
     for (const m of this.passes.values()) m.dispose();

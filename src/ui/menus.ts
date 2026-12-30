@@ -6,9 +6,10 @@ import { audio, sfx } from '../view/sound';
 import type { ChestKind, Pin, Stage3D, Turntable, View } from '../view/stage3d';
 import { dialog, h, toast } from './dom';
 import { OnlinePage } from './online';
+import { WorldPage } from './world';
 
 const LANDS: Land[] = ['Corn', 'Plains', 'Swamp', 'Cotton', 'Sand'];
-const TABS = { map: 'Map', online: 'Online', deck: 'Deck', shop: 'Shop', forge: 'Forge', settings: 'Settings' } as const;
+const TABS = { world: 'World', map: 'Duels', online: 'Online', deck: 'Deck', shop: 'Shop', forge: 'Forge', settings: 'Settings' } as const;
 type Tab = keyof typeof TABS;
 
 export class Menus {
@@ -20,9 +21,11 @@ export class Menus {
   private starting = false; private awake = false; private failed = false;
   private slot = h('div'); private pins: Pin[] = [];
   private featured = ''; private opening = false;
-  readonly war: OnlinePage;
+  readonly war: OnlinePage; private globe: WorldPage;
   constructor(private art: Assets, private profile: Profile, private fight: (q: QuestDef) => void, private changeFiles: () => void) {
     this.war = new OnlinePage(art, profile);
+    this.globe = new WorldPage(art, profile, { duel: (q) => void this.questDialog(q), go: (tab) => this.render(tab), purse: () => this.render(), flat: (why) => this.flatten(why) });
+    if (this.solid) this.tab = 'world';
     this.war.redraw = () => { if (this.awake && this.tab === 'online') this.render(); };
   }
 
@@ -32,7 +35,9 @@ export class Menus {
     this.tab = tab; this.awake = true;
     const s = this.profile.save;
     const purse = (icon: string, n: number, name: string) => h('span', { class: 'purse', title: name }, this.art.spriteEl(icon, 24), h('b', {}, n.toLocaleString()), h('span', { class: 'sr' }, name));
-    const main = h('main', { class: solid ? `solid at-${tab}` : undefined }, ...(solid ? this.solidPage(tab) : this[tab]()));
+    const roam = solid && tab === 'world';
+    if (roam) { this.stage?.destroy(); this.stage = null; } else this.globe.sleep();
+    const main = h('main', { class: solid ? `solid at-${tab}` : undefined }, ...(roam ? [this.globe.root] : solid ? this.solidPage(tab) : this[tab]()));
     this.root.classList.toggle('deep', solid);
     this.root.replaceChildren(
       ...(solid && this.stage ? [this.stage.canvas] : []),
@@ -41,7 +46,7 @@ export class Menus {
         h('div', { class: 'purses' }, purse('UI_Coin_Icon', s.coins, 'coins'), purse('UI_Gem_Icon', s.gems, 'gems'))),
       main);
     scroller()!.scrollTop = keep;
-    if (solid) void this.showStage(); else this.sleep(true);
+    if (roam) void this.globe.show(); else if (solid) void this.showStage(); else this.sleep(true);
   }
   /** Scrolls to the next unbeaten duel, for use once the screen is attached. */
   focusCurrent(): void { const next = this.pins.find((p) => p.next); if (this.solid && next) this.stage?.travel(next.id); this.root.querySelector('.quest.next')?.scrollIntoView({ block: 'center' }); }
@@ -51,7 +56,7 @@ export class Menus {
   // ---- 3D pages ----
   private get solid(): boolean { return this.profile.save.settings.board3d && !this.failed; }
   /** Stops the 3D scene, for example during a duel, so only one runs at a time. */
-  sleep(awake = false): void { this.awake = awake; this.stage?.destroy(); this.stage = null; }
+  sleep(awake = false): void { this.awake = awake; this.globe.sleep(); this.stage?.destroy(); this.stage = null; }
   /** The same content as the flat page, arranged around an open area for the scene. */
   private solidPage(tab: Tab): Node[] {
     this.slot = h('div', { class: 'slot3d' }, this.stage ? null : h('p', { class: 'wait' }, 'Loading the 3D view'));
@@ -108,7 +113,7 @@ export class Menus {
   /** Falls back to the flat pages until the next visit, without changing the setting. */
   private flatten(why: string): void {
     if (this.failed) return;
-    this.failed = true; this.sleep(this.awake);
+    this.failed = true; this.sleep(this.awake); if (this.tab === 'world') this.tab = 'map';
     if (this.awake) { toast(why); this.render(); }
   }
   /** A turntable that replaces a flat picture as soon as its model is ready. */
@@ -123,6 +128,11 @@ export class Menus {
     return box;
   }
 
+  /** Shown instead of the open world when 3D is off. */
+  private world(): Node[] {
+    return [h('h2', {}, 'Open world'), h('p', {}, 'The open world needs 3D graphics, which are turned off. All duels are also on the Duels page.'),
+      h('div', { class: 'row' }, h('button', { class: 'btn green', onclick: () => { this.profile.save.settings.board3d = true; this.failed = false; this.profile.persist(); this.render(); } }, 'Turn on 3D'), h('button', { class: 'btn', onclick: () => this.render('map') }, 'Go to Duels'))];
+  }
   private online(): Node[] { return this.solid ? this.war.render() : [h('div', { class: 'online' }, ...this.war.render())]; }
 
   // ---- campaign ----
@@ -138,14 +148,14 @@ export class Menus {
   }
   private async questDialog(q: QuestDef): Promise<void> {
     sfx('tap');
-    const p = this.profile, foe = p.leaderById.get(q.leader)!, best = p.stars(q), problem = p.deckProblem(), award = q.award && !(q.award in p.save.leaders) ? p.leaderById.get(q.award) : null;
+    const p = this.profile, foe = p.leaderById.get(q.leader)!, best = p.stars(q), problem = p.deckProblem(), mine = p.level(p.deck.leader), award = q.award && !(q.award in p.save.leaders) ? p.leaderById.get(q.award) : null;
     const go = await dialog<boolean>(`Duel ${q.id}: ${foe.name}`, (close) => [
       h('div', { class: 'versus' }, this.figure(170, this.art.spriteEl(foe.art, 120, 120, true), (t) => t.leader(q.leader)), h('div', {},
         h('p', {}, `Level ${q.level}, ${leaderHp(foe, q.level)} health`), h('p', {}, foe.desc),
         h('p', { class: 'meta' }, `Wins ${q.coins[0]} to ${q.coins[1]} coins and ${Math.floor(q.xp[0])} to ${Math.floor(q.xp[1])} XP.${award ? ` First win also unlocks ${award.name}.` : ''}`))),
       h('h3', {}, 'Star goals'), h('ul', { class: 'goals' }, ...q.conditions.map((id) => h('li', {}, p.data.conditions[id]?.desc ?? id))),
       h('p', { class: 'meta' }, best ? `Best so far: ${best} of 3 stars.` : 'Stars count goals met in a single win.'),
-      problem ? h('p', { class: 'note' }, problem) : null,
+      problem ? h('p', { class: 'note' }, problem) : q.level > mine + 3 ? h('p', { class: 'note' }, `This hero is ${q.level - mine} levels above yours. Expect a hard duel.`) : null,
       h('div', { class: 'row' }, h('button', { class: 'btn green', disabled: !!problem, onclick: () => close(true) }, `Fight with ${p.deck.name}`), h('button', { class: 'btn grey', onclick: () => close(false) }, 'Back')),
     ]);
     if (go) this.fight(q);
@@ -198,7 +208,7 @@ export class Menus {
       h('button', { class: 'mini', disabled: off, 'aria-label': `${verb} ${c.name}`, onclick: () => { if (act()) { sfx('card'); this.render(); } else toast('The deck is full, or it already holds the maximum copies.'); } }, verb));
   }
   private async chooseHero(): Promise<void> {
-    const p = this.profile, id = await dialog<string>('Choose a hero', (close) => [h('div', { class: 'heroes' }, ...Object.keys(p.save.leaders).map((x) => { const l = p.leaderById.get(x)!; return h('button', { class: 'hero-btn', onclick: () => close(x) }, this.art.spriteEl(l.art, 72, 72, true), h('span', {}, h('b', {}, `${l.name}, level ${p.level(x)}`), h('br'), l.desc)); })), h('p', { class: 'meta' }, 'Win duels on the map to unlock more heroes.')]);
+    const p = this.profile, id = await dialog<string>('Choose a hero', (close) => [h('div', { class: 'heroes' }, ...Object.keys(p.save.leaders).map((x) => { const l = p.leaderById.get(x)!; return h('button', { class: 'hero-btn', onclick: () => close(x) }, this.art.spriteEl(l.art, 72, 72, true), h('span', {}, h('b', {}, `${l.name}, level ${p.level(x)}`), h('br'), l.desc)); })), h('p', { class: 'meta' }, 'Win duels to unlock more heroes.')]);
     if (id) { p.deck.leader = id; p.persist(); this.render(); }
   }
   private async inspect(c: CardDef): Promise<void> {

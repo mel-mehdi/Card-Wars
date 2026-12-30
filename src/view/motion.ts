@@ -1,4 +1,4 @@
-import { AnimationMixer, Euler, LoopOnce, Mesh, MathUtils, Quaternion, Vector3, type AnimationAction, type AnimationClip, type Group, type Material, type Object3D, type Texture } from 'three';
+import { AnimationMixer, Euler, LoopOnce, Matrix4, Mesh, MathUtils, Quaternion, SkinnedMesh, Vector3, type AnimationAction, type AnimationClip, type Group, type Material, type Object3D, type Texture } from 'three';
 import { calm, ease, easeOut } from './kit3d';
 
 const { clamp, damp } = MathUtils, PI = Math.PI;
@@ -261,27 +261,45 @@ const FACES: Record<string, Sheet> = {
 const EYES: Sheet = [[0, 1], [2, 3], [5, 7], [6], [0, 1]]; // Ice King keeps his on a mesh of their own
 const ORDER: Face[] = ['idle', 'happy', 'sad', 'defeated', 'play'];
 
-/** A seated hero: original clips for moods, a face that blinks and changes, and a head that follows the duel. */
-export class Hero {
-  readonly mixer: AnimationMixer;
-  private clips: Map<string, AnimationClip>; private current: AnimationAction | null = null; private stuck = false; private face: Face = 'idle';
-  private faces: { map: Texture; cell: number; sheet: Sheet; shown: number }[] = [];
-  private head?: Object3D; private chest?: Object3D; private bend: Bender;
-  private blink = 2; private shut = 0; private bored = 6; private gaze = 0; private watch: number | null = null; private clock = Math.random() * 9; private free = 0;
-  constructor(object: Object3D, clips: AnimationClip[], file: string) {
-    this.mixer = new AnimationMixer(object); this.clips = new Map(clips.map((c) => [c.name, c])); this.bend = new Bender(object, object);
+/** A hero's drawn face: it changes with the mood and blinks. */
+class Faces {
+  private all: { map: Texture; cell: number; sheet: Sheet; shown: number }[] = []; private blink = 2; private shut = 0;
+  constructor(object: Object3D, file: string) {
     const name = file.replace(/^l_/, '').replace(/^finn.+/, 'finn'), sheet = FACES[name];
     object.traverse((o) => {
-      if (/^Puppet_Head$/i.test(o.name)) this.head ??= o;
-      if (/^Puppet_Spine1?$/i.test(o.name)) this.chest = o;
       if (!(o instanceof Mesh) || !/^M_(MOUTH|EYES)$/.test(o.name) || !sheet) return;
       const m = (o.material as Material & { map: Texture }).clone(), uv = o.geometry.attributes.uv; m.map = m.map.clone(); m.onBeforeCompile = o.material.onBeforeCompile; m.customProgramCacheKey = o.material.customProgramCacheKey; o.material = m;
       let u = 0, v = 0; for (let i = 0; i < uv.count; i++) { u += uv.getX(i); v += uv.getY(i); }
       const cell = Math.floor((u / uv.count) * 4) + Math.floor((v / uv.count) * 4) * 4;
-      this.faces.push({ map: m.map, cell, sheet: o.name === 'M_EYES' ? EYES : sheet, shown: cell });
+      this.all.push({ map: m.map, cell, sheet: o.name === 'M_EYES' ? EYES : sheet, shown: cell });
+    });
+  }
+  show(face: Face, dt = 0): void {
+    if (this.shut > 0) this.shut -= dt; else if ((this.blink -= dt) < 0) { this.shut = 0.13; this.blink = Math.random() < 0.2 ? 0.22 : 1.6 + Math.random() * 3.6; }
+    for (const f of this.all) {
+      const [open, shut] = f.sheet[Math.max(0, ORDER.indexOf(face === 'rare' ? 'play' : face))], cell = this.shut > 0 && shut !== undefined ? shut : open;
+      if (cell === f.shown) continue;
+      f.shown = cell; f.map.offset.set(((cell % 4) - (f.cell % 4)) / 4, (Math.floor(cell / 4) - Math.floor(f.cell / 4)) / 4);
+    }
+  }
+}
+
+/** A seated hero: original clips for moods, a face that blinks and changes, and a head that follows the duel. */
+export class Hero {
+  readonly mixer: AnimationMixer;
+  private clips: Map<string, AnimationClip>; private current: AnimationAction | null = null; private stuck = false; private face: Face = 'idle';
+  private faces: Faces;
+  private head?: Object3D; private chest?: Object3D; private bend: Bender;
+  private bored = 6; private gaze = 0; private watch: number | null = null; private clock = Math.random() * 9; private free = 0;
+  constructor(object: Object3D, clips: AnimationClip[], file: string) {
+    this.mixer = new AnimationMixer(object); this.clips = new Map(clips.map((c) => [c.name, c])); this.bend = new Bender(object, object);
+    this.faces = new Faces(object, file);
+    object.traverse((o) => {
+      if (/^Puppet_Head$/i.test(o.name)) this.head ??= o;
+      if (/^Puppet_Spine1?$/i.test(o.name)) this.chest = o;
     });
     this.mixer.addEventListener('finished', () => { if (!this.stuck) this.act('idle'); });
-    this.act('idle'); this.mixer.update(0); this.show();
+    this.act('idle'); this.mixer.update(0); this.faces.show(this.face);
   }
   private act(name: Face | 'fidget'): void {
     const clip = this.clips.get(name) ?? (name === 'rare' ? this.clips.get('play') : undefined);
@@ -303,18 +321,10 @@ export class Hero {
     const chain: Object3D[] = []; for (let o = mount.parent; o; o = o.parent) if (/arm/i.test(o.name)) chain.push(o); else if (chain.length) break;
     this.cards = { hand: mount, chain, at, up: 1 };
   }
-  private show(): void {
-    for (const f of this.faces) {
-      const [open, shut] = f.sheet[Math.max(0, ORDER.indexOf(this.face === 'rare' ? 'play' : this.face))], cell = this.shut > 0 && shut !== undefined ? shut : open;
-      if (cell === f.shown) continue;
-      f.shown = cell; f.map.offset.set(((cell % 4) - (f.cell % 4)) / 4, (Math.floor(cell / 4) - Math.floor(f.cell / 4)) / 4);
-    }
-  }
   update(dt: number): void {
     this.mixer.update(dt); this.clock += dt;
-    if (this.shut > 0) this.shut -= dt; else if ((this.blink -= dt) < 0) { this.shut = 0.13; this.blink = Math.random() < 0.2 ? 0.22 : 1.6 + Math.random() * 3.6; }
     if (this.face === 'idle' && (this.bored -= dt) < 0) { this.bored = 9 + Math.random() * 9; this.act('fidget'); }
-    this.show();
+    this.faces.show(this.face, dt);
     // Clips that act keep the head; while idle it follows what happens on the table.
     this.free = Math.max(0, this.free - dt);
     const wander = Math.sin(this.clock * 0.43) * 0.12 + Math.sin(this.clock * 0.19 + 2) * 0.1;
@@ -322,5 +332,67 @@ export class Hero {
     this.bend.add(this.head, this.watch === null ? 0.02 : 0.1 * (this.free ? 0 : 1), this.gaze, Math.sin(this.clock * 0.6) * 0.02); this.bend.add(this.chest, Math.sin(this.clock * 1.7) * 0.012, this.gaze * 0.2);
     this.bend.apply();
     if (this.cards) { const c = this.cards; c.up = damp(c.up, this.stuck ? 0 : 1, 5, dt); this.bend.reach(c.chain, c.hand, c.at.clone().add(new Vector3(0, Math.sin(this.clock * 1.1) * 0.35, this.gaze * 1.5)), c.up); }
+  }
+}
+
+/** A hero on foot. The original models only have seated clips, so they are stood up in the pose they were built in and walk with their own bones. */
+export class Walker {
+  /** Height of the standing model, in its own units. */
+  readonly height: number;
+  cheer = 0;
+  private bend: Bender; private faces: Faces; private legs: { top: Object3D; low?: Object3D; side: number }[] = []; private arms: { top: Object3D; low?: Object3D; side: number }[] = [];
+  private head?: Object3D; private chest?: Object3D; private step = 0; private go = 0; private air = 0; private lean = 0; private clock = 0;
+  /** `frame` is the group around the model; its +z is forward. The model must be its child, with no turn of its own. */
+  constructor(private object: Object3D, frame: Object3D, file: string) {
+    let body: SkinnedMesh | null = null;
+    object.traverse((o) => { if (o instanceof SkinnedMesh && (!body || o.skeleton.bones.length > body.skeleton.bones.length)) body = o; });
+    this.faces = new Faces(object, file); this.bend = new Bender(object, frame);
+    const main = body as SkinnedMesh | null;
+    if (!main) { this.height = 60; return; }
+    frame.updateWorldMatrix(true, true);
+    // The mesh was modelled lying along z, so the frame is tipped upright. Eyelids and the like keep their place on the head.
+    const rest = new Map(main.skeleton.bones.map((b, i) => [b as Object3D, main.skeleton.boneInverses[i].clone().invert()])), upright = object.matrixWorld.clone().multiply(new Matrix4().makeRotationX(-PI / 2));
+    object.traverse((o) => {
+      const want = rest.get(o);
+      if (want) { o.parent!.matrixWorld.clone().invert().multiply(upright).multiply(want).decompose(o.position, o.quaternion, o.scale); o.updateMatrix(); }
+      o.updateWorldMatrix(false, false);
+    });
+    main.geometry.computeBoundingBox();
+    const { min, max } = main.geometry.boundingBox!, find = (re: RegExp): Object3D | undefined => { let hit: Object3D | undefined; object.traverse((o) => { if (!hit && re.test(o.name)) hit = o; }); return hit; };
+    object.position.y -= min.z * object.scale.y; this.height = max.z - min.z;
+    this.head = find(/^Puppet_Head$/i); this.chest = find(/^Puppet_Spine1?$/i);
+    const left = find(/L_Thigh$|ThighL$/), right = find(/R_Thigh$|ThighR$/);
+    if (left && right) this.legs = [{ top: left, low: find(/L_Calf$|CalfL$|^Puppet_Calf$/), side: 1 }, { top: right, low: find(/R_Calf$|CalfR$/), side: -1 }];
+    // Arms are modelled stretched out; let them hang.
+    const world = new Quaternion(), turn = new Quaternion(), above = new Quaternion(), from = new Vector3(), to = new Vector3();
+    frame.getWorldQuaternion(world);
+    const set = (b: Object3D, x: number, z: number) => { turn.setFromEuler(new Euler(x, 0, z)).premultiply(world).multiply(world.clone().invert()); b.parent!.getWorldQuaternion(above); b.quaternion.premultiply(above.clone().invert().multiply(turn).multiply(above)); b.updateWorldMatrix(false, true); };
+    for (const [side, up, low] of [[1, find(/L_UpperArm$/), find(/L_Forearm$/)], [-1, find(/R_UpperArm$/), find(/R_Forearm$/)]] as const) {
+      if (!up || !low) continue;
+      low.getWorldPosition(to).sub(up.getWorldPosition(from)).applyQuaternion(world.clone().invert());
+      set(up, 0, -Math.sign(to.x) * (Math.atan2(Math.abs(to.x), -to.y) - 0.2)); set(low, -0.3, 0);
+      this.arms.push({ top: up, low, side });
+    }
+  }
+  /** `pace` is the ground covered per second in body heights; `rise` is above 0 in the air. */
+  update(dt: number, pace: number, rise: number, turning = 0): void {
+    const { bend } = this;
+    this.clock += dt; this.cheer = Math.max(0, this.cheer - dt);
+    this.go = damp(this.go, Math.min(1.25, pace / 3.2), 10, dt); this.air = damp(this.air, rise > 0.05 ? 1 : 0, 14, dt); this.lean = damp(this.lean, turning, 6, dt);
+    this.step += dt * (3.2 + pace * 1.75) * (this.go > 0.03 ? 1 : 0);
+    const g = this.go * (1 - this.air), s = Math.sin(this.step), c = Math.cos(this.step), idle = 1 - Math.min(1, this.go), breath = Math.sin(this.clock * 1.9), joy = Math.min(1, this.cheer * 3);
+    for (const l of this.legs) {
+      bend.add(l.top, -s * l.side * 0.75 * g - this.air * (l.side > 0 ? 0.75 : -0.25));
+      bend.add(l.low, Math.max(0, -c * l.side) * 1.05 * g + 0.8 * this.air);
+    }
+    for (const a of this.arms) {
+      bend.add(a.top, s * a.side * 0.7 * g - this.air * 0.5, 0, a.side * (this.air * 0.9 + breath * 0.025 * idle + joy * 2.4 * (0.9 + 0.1 * Math.sin(this.clock * 14))));
+      bend.add(a.low, -0.55 * g * Math.min(1, this.go));
+    }
+    bend.add(this.chest, 0.1 * g + breath * 0.012, -s * 0.1 * g, -this.lean * 0.12); bend.add(this.head, -0.06 * g + breath * 0.01, Math.sin(this.clock * 0.5) * 0.25 * idle);
+    bend.apply();
+    // Those without legs to show bob along instead.
+    this.object.parent!.position.y = this.legs.length ? Math.abs(c) * 0.05 * this.height * this.object.scale.y * g : (0.03 + 0.05 * Math.abs(s) * g) * this.height * this.object.scale.y;
+    this.faces.show(this.cheer > 0 ? 'happy' : 'idle', dt);
   }
 }
